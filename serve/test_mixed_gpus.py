@@ -1,8 +1,10 @@
 """serve/mixed_gpus.py: the two-GPU mode's config switch (on by itself where found), its arguments, and its fallback to one GPU."""
+import json
 import os
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from serve import mixed_gpus as MG  # noqa: E402
@@ -37,8 +39,13 @@ class TestMixedGpus(unittest.TestCase):
             self.assertIsNone(MG.config_of(dict(CFG, mixed_gpus=False)))   # (switched off)
             self.assertEqual(MG.config_of(dict(CFG, mixed_gpus=6))["layers"], 6)
             self.assertIsNone(MG.config_of(dict(CFG, backend="cuda")))
-            MG.windows = lambda: True           # (Windows: as before)
+            MG.windows = lambda: True           # (Windows: cross-vendor is enabled too)
+            self.assertEqual(MG.config_of(dict(CFG))["layers"], "auto")
+            self.assertIsNone(MG.why_not(dict(CFG)))
+            # still falls back when the partner build is missing
+            MG.Path.is_file = lambda self: False
             self.assertIsNone(MG.config_of(dict(CFG)))
+            self.assertIn("no CUDA build", MG.why_not(dict(CFG)))
         finally:
             MG.nvidia_listed, MG.windows, MG.Path.is_file, MG.AUTO = real
 
@@ -86,14 +93,14 @@ class TestMixedGpus(unittest.TestCase):
         e = cls("/x/build-hip/maya-ds4", ["--pack", "/p"], mixed={"layers": "auto", "exe": "/nope/maya-ds4", "gpu": 0})
         self.assertEqual(e.started[0], "/x/build-hip/maya-ds4")   # the AMD GPU alone, its own command
         self.assertFalse(e.mixed_on)
-        self.assertIn("not on Windows" if os.name == "nt" else "no CUDA build", e.mixed_off)
+        self.assertIn("no CUDA build", e.mixed_off)
 
     def test_parallel_runs_one_gpu(self):
         cls = MG.engine_class(Base, lambda pid: None)
         e = cls("/x/build-hip/maya-ds4", ["--pack", "/p", "--parallel", "2"],
                 mixed={"layers": "auto", "exe": sys.executable, "gpu": 0})
         self.assertFalse(e.mixed_on)
-        self.assertIn("not on Windows" if os.name == "nt" else "--parallel", e.mixed_off)
+        self.assertIn("--parallel", e.mixed_off)
 
     def test_nemochonk_cuda_and_hip_both_directions(self):
         nc_hip = {"exe": "/x/build-hip/maya-nemochonk", "backend": "hip", "args": ["--model", "/m.gguf"]}
@@ -158,11 +165,9 @@ class TestMixedGpus(unittest.TestCase):
                        "layers": "auto", "exe": "/nope/maya-nemochonk", "gpu": 0, "mode": "helper", "experts": "auto"})
         self.assertEqual(e.started[0], "/x/build-cuda/maya-nemochonk")
         self.assertFalse(e.mixed_on)
-        self.assertIn("not on Windows" if os.name == "nt" else "no HIP build", e.mixed_off)
+        self.assertIn("no HIP build", e.mixed_off)
 
     def test_nemochonk_helper_env_mixed_gpu_nonzero(self):
-        if os.name == "nt":
-            return
         launched = []
 
         class FakeProc:
@@ -178,7 +183,7 @@ class TestMixedGpus(unittest.TestCase):
                 return 0
 
         def fake_popen(cmd, **kw):
-            launched.append((list(cmd), dict(kw.get("env") or {})))
+            launched.append((list(cmd), dict(kw.get("env") or {}), dict(kw)))
             return FakeProc()
 
         class BaseWithInfo(Base):
@@ -190,43 +195,216 @@ class TestMixedGpus(unittest.TestCase):
                 pass
 
         cls = MG.engine_class(BaseWithInfo, lambda pid: None)
-        real = (MG.subprocess.Popen, MG.Path.is_file)
+        real = (MG.subprocess.Popen, MG.Path.is_file, MG.windows)
         try:
             MG.subprocess.Popen = fake_popen
             MG.Path.is_file = lambda self: True
-
-            # HIP helper with mixed_gpu=1: must set only ROCR_VISIBLE_DEVICES=1 (never HIP_VISIBLE_DEVICES=1 too)
             parent_env = {"HIP_VISIBLE_DEVICES": "0", "ROCR_VISIBLE_DEVICES": "0", "CUDA_VISIBLE_DEVICES": "0"}
+
+            # Linux: HIP helper sets only ROCR_VISIBLE_DEVICES=1 (never HIP_VISIBLE_DEVICES)
+            MG.windows = lambda: False
             e = cls("/x/build-cuda/maya-nemochonk", ["--model", "/m.gguf"], env=parent_env,
                     mixed={"engine": "maya-nemochonk", "lead_backend": "cuda", "helper_backend": "hip",
                            "layers": "auto", "exe": "/x/build-hip/maya-nemochonk", "gpu": 1,
                            "mode": "helper", "experts": "cold"})
             self.assertTrue(e.mixed_on)
             self.assertEqual(len(launched), 1)
-            hcmd, henv = launched[0]
+            hcmd, henv, hkw = launched[0]
             self.assertEqual(henv.get("ROCR_VISIBLE_DEVICES"), "1")
             self.assertNotIn("HIP_VISIBLE_DEVICES", henv)
             self.assertNotIn("CUDA_VISIBLE_DEVICES", henv)
             self.assertEqual(hcmd[hcmd.index("--gpus") + 1], "0")
             shm_name = hcmd[hcmd.index("--rhelper-serve") + 1]
             self.assertEqual(e.started[4].get("MAYA_NC_RHELPER"), shm_name)
+            self.assertIsNotNone(hkw.get("preexec_fn"))
             e.close()
 
-            # CUDA helper with mixed_gpu=2: must set CUDA_VISIBLE_DEVICES=2 and drop both HIP/ROCR vars
+            # Windows: HIP helper must set HIP_VISIBLE_DEVICES=1 and drop ROCR/CUDA vars (ROCR is ignored there)
+            MG.windows = lambda: True
+            e_win = cls("/x/build-cuda/maya-nemochonk.exe", ["--model", "/m.gguf"], env=parent_env,
+                        mixed={"engine": "maya-nemochonk", "lead_backend": "cuda", "helper_backend": "hip",
+                               "layers": "auto", "exe": "/x/build-hip/maya-nemochonk.exe", "gpu": 1,
+                               "mode": "helper", "experts": "cold"})
+            self.assertTrue(e_win.mixed_on)
+            self.assertEqual(len(launched), 2)
+            hcmd2, henv2, hkw2 = launched[1]
+            self.assertEqual(henv2.get("HIP_VISIBLE_DEVICES"), "1")
+            self.assertNotIn("ROCR_VISIBLE_DEVICES", henv2)
+            self.assertNotIn("CUDA_VISIBLE_DEVICES", henv2)
+            self.assertEqual(hcmd2[hcmd2.index("--gpus") + 1], "0")
+            self.assertIsNone(hkw2.get("preexec_fn"))
+            e_win.close()
+
+            # CUDA helper with mixed_gpu=2: sets CUDA_VISIBLE_DEVICES=2 and drops both HIP/ROCR vars (both OSes)
+            MG.windows = lambda: False
             e2 = cls("/x/build-hip/maya-nemochonk", ["--model", "/m.gguf"], env=parent_env,
                      mixed={"engine": "maya-nemochonk", "lead_backend": "hip", "helper_backend": "cuda",
                             "layers": "auto", "exe": "/x/build-cuda/maya-nemochonk", "gpu": 2,
                             "mode": "helper", "experts": "hot"})
             self.assertTrue(e2.mixed_on)
-            self.assertEqual(len(launched), 2)
-            _, henv2 = launched[1]
-            self.assertEqual(henv2.get("CUDA_VISIBLE_DEVICES"), "2")
-            self.assertEqual(henv2.get("CUDA_DEVICE_ORDER"), "PCI_BUS_ID")
-            self.assertNotIn("HIP_VISIBLE_DEVICES", henv2)
-            self.assertNotIn("ROCR_VISIBLE_DEVICES", henv2)
+            self.assertEqual(len(launched), 3)
+            _, henv3, _ = launched[2]
+            self.assertEqual(henv3.get("CUDA_VISIBLE_DEVICES"), "2")
+            self.assertEqual(henv3.get("CUDA_DEVICE_ORDER"), "PCI_BUS_ID")
+            self.assertNotIn("HIP_VISIBLE_DEVICES", henv3)
+            self.assertNotIn("ROCR_VISIBLE_DEVICES", henv3)
             e2.close()
         finally:
-            MG.subprocess.Popen, MG.Path.is_file = real
+            MG.subprocess.Popen, MG.Path.is_file, MG.windows = real
+
+    def test_windows_amd_igpu_skip_and_default_gpu(self):
+        import setup as S
+        nc_cuda = {"exe": "/x/build/maya-nemochonk.exe", "backend": "cuda", "args": ["--model", "/m.gguf"]}
+        nc_hip = {"exe": "/x/build-hip/maya-nemochonk.exe", "backend": "hip", "args": ["--model", "/m.gguf"]}
+        amd = [{"index": 0, "arch": "gfx1036", "name": "AMD Radeon(TM) Graphics", "vram_gb": 1.0, "vendor": "amd"},
+               {"index": 1, "arch": "gfx1201", "name": "AMD Radeon RX 9070 XT", "vram_gb": 16.0, "vendor": "amd"}]
+        real = (MG.windows, MG.Path.is_file, MG._find_hip_info)
+        try:
+            MG.windows = lambda: True
+            MG.Path.is_file = lambda self: True
+            MG._find_hip_info = lambda: "C:/ROCm/bin/hipInfo.exe"
+            with mock.patch.object(S, "amd_gpus", return_value=amd) as m_amd:
+                self.assertEqual(MG.amd_gpu_indices(), [1])
+                m_amd.assert_called_once_with("C:/ROCm/bin/hipInfo.exe")
+            self.assertTrue(MG.amd_listed())
+            # CUDA lead (NemoChonk): HIP helper defaults to the supported discrete AMD GPU (1), not 0
+            m = MG.config_of(dict(nc_cuda))
+            self.assertIsNotNone(m)
+            self.assertEqual(m["helper_backend"], "hip")
+            self.assertEqual(m["gpu"], 1)
+            # Explicit mixed_gpu is honored
+            self.assertEqual(MG.config_of(dict(nc_cuda, mixed_gpus=True, mixed_gpu=3))["gpu"], 3)
+            # HIP lead (CUDA helper) keeps GPU 0
+            self.assertEqual(MG.config_of(dict(nc_hip, mixed_gpus=True))["gpu"], 0)
+            # Fallback to Windows adapters when hipInfo gives nothing; still filters the iGPU out
+            with mock.patch.object(S, "amd_gpus", return_value=[]), \
+                 mock.patch.object(S, "windows_amd_adapters", return_value=amd):
+                self.assertEqual(MG.amd_gpu_indices(), [1])
+            # Errors degrade gracefully to []
+            with mock.patch.object(S, "amd_gpus", side_effect=OSError("boom")):
+                self.assertEqual(MG.amd_gpu_indices(), [])
+        finally:
+            MG.windows, MG.Path.is_file, MG._find_hip_info = real
+
+    def test_prepend_partner_lib_dirs(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            exe_dir = root / "build-hip"
+            lib1 = root / "rocm" / "bin"
+            lib2 = root / "rocm" / "lib"
+            for d in (exe_dir, lib1, lib2):
+                d.mkdir(parents=True)
+            exe = exe_dir / "maya-nemochonk.exe"
+            exe.write_bytes(b"")
+            (exe_dir / "MAYA-BUILD.json").write_text(
+                json.dumps({"lib_dirs": [str(lib1), str(lib2), str(lib1)]}), encoding="utf-8")
+            real = MG.windows
+            try:
+                MG.windows = lambda: True
+                base = {"PATH": os.pathsep.join([str(lib2), r"C:\Windows"])}
+                out = MG._prepend_partner_lib_dirs(base, str(exe))
+                parts = out["PATH"].split(os.pathsep)
+                self.assertEqual(parts[0], str(lib1))
+                self.assertEqual(parts[1], str(lib2))
+                self.assertEqual(parts[2], str(exe_dir))
+                self.assertEqual(len(parts), len(set(parts)))
+                self.assertNotIn("LD_LIBRARY_PATH", out)
+                self.assertEqual(base["PATH"], os.pathsep.join([str(lib2), r"C:\Windows"]))   # input not mutated
+
+                # Windows env may spell it "Path": match case-insensitively and never lose existing entries
+                mixed = {"Path": os.pathsep.join([str(lib2), r"C:\Windows"])}
+                out_mixed = MG._prepend_partner_lib_dirs(mixed, str(exe))
+                pkeys = [k for k in out_mixed if k.upper() == "PATH"]
+                self.assertEqual(pkeys, ["Path"])
+                mparts = out_mixed["Path"].split(os.pathsep)
+                self.assertEqual(mparts[:3], [str(lib1), str(lib2), str(exe_dir)])
+                self.assertIn(r"C:\Windows", mparts)
+
+                # both variants present: merged into one key, preserving entries from both
+                both = {"PATH": str(lib1), "Path": os.pathsep.join([str(lib2), r"C:\Windows"])}
+                out_both = MG._prepend_partner_lib_dirs(both, str(exe))
+                bkeys = [k for k in out_both if k.upper() == "PATH"]
+                self.assertEqual(len(bkeys), 1)
+                bparts = out_both[bkeys[0]].split(os.pathsep)
+                self.assertEqual(bparts[:3], [str(lib1), str(lib2), str(exe_dir)])
+                self.assertIn(r"C:\Windows", bparts)
+
+                MG.windows = lambda: False
+                out_lin = MG._prepend_partner_lib_dirs({"LD_LIBRARY_PATH": "/opt/lib"}, str(exe))
+                lparts = out_lin["LD_LIBRARY_PATH"].split(os.pathsep)
+                self.assertEqual(lparts[:3], [str(lib1), str(lib2), str(exe_dir)])
+                self.assertIn("/opt/lib", lparts)
+                self.assertNotIn("PATH", out_lin)
+            finally:
+                MG.windows = real
+
+    def test_partner_exe_falls_back_to_build_cuda_stamp_with_nvcc_only(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "build-hip").mkdir()
+            (root / "build").mkdir()
+            exe_name = "maya-nemochonk.exe"
+            (root / "build-hip" / exe_name).write_bytes(b"")
+            alt = root / "build" / exe_name
+            alt.write_bytes(b"")
+            (root / "build" / "MAYA-BUILD.json").write_text(
+                json.dumps({"nvcc": "C:/CUDA/bin/nvcc.exe", "archs": [89]}), encoding="utf-8")
+            cfg = {"exe": str(root / "build-hip" / exe_name), "backend": "hip",
+                   "args": ["--model", "/m.gguf"]}
+            self.assertEqual(MG.helper_exe(cfg), str(alt))
+            self.assertEqual(MG.cuda_exe(cfg), str(alt))
+            # no nvcc and no backend key: not a CUDA stamp, no fallback
+            (root / "build" / "MAYA-BUILD.json").write_text(json.dumps({"archs": [89]}), encoding="utf-8")
+            self.assertEqual(MG.helper_exe(cfg), str(root / "build-cuda" / exe_name))
+
+    def test_windows_popen_preexec_none_deepseek_helper(self):
+        launched = []
+
+        class FakeProc:
+            pid = 5150
+
+            def poll(self):
+                return None
+
+            def terminate(self):
+                pass
+
+            def wait(self, timeout=None):
+                return 0
+
+        def fake_popen(cmd, **kw):
+            launched.append(dict(kw))
+            return FakeProc()
+
+        class BaseWithInfo(Base):
+            def __init__(self, exe, args, cwd=None, log=None, env=None):
+                super().__init__(exe, args, cwd, log, env)
+                self.info = {}
+
+            def close(self):
+                pass
+
+        cls = MG.engine_class(BaseWithInfo, lambda pid: None)
+        real = (MG.subprocess.Popen, MG.Path.is_file, MG.windows, MG._attach_kill_job, MG._set_win_affinity)
+        try:
+            MG.subprocess.Popen = fake_popen
+            MG.Path.is_file = lambda self: True
+            MG.windows = lambda: True
+            MG._attach_kill_job = lambda p: True
+            aff = []
+            MG._set_win_affinity = lambda p, cpus: aff.append(list(cpus)) or True
+            e = cls("/x/build-hip/maya-ds4", ["--pack", "/p"], env={"PATH": "C:/Windows"},
+                    mixed={"layers": "auto", "exe": "/x/build-cuda/maya-ds4", "gpu": 0, "mode": "helper",
+                           "experts": "hot", "cpus": [2, 3]})
+            self.assertTrue(e.mixed_on)
+            self.assertEqual(len(launched), 1)
+            self.assertIsNone(launched[0].get("preexec_fn"))
+            self.assertEqual(aff, [[2, 3]])
+            e.close()
+        finally:
+            (MG.subprocess.Popen, MG.Path.is_file, MG.windows, MG._attach_kill_job, MG._set_win_affinity) = real
 
     def test_nemochonk_explicit_off_skips_autodetect_both_vendors(self):
         """Explicit mixed_gpus=False / 'off' must short-circuit BEFORE auto_found for both CUDA and HIP leads."""

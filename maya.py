@@ -4857,14 +4857,14 @@ def mixed_gpus_is_off(v) -> bool:
 
 
 def mixed_builds(a, pc, llama: Path, target: str, quiet: bool = False) -> bool:
-    """Linux, two GPUs of different makers: the second engine the two-GPU mode ("mixed_gpus") needs.
+    """Two GPUs of different makers (Linux or Windows): the second engine the two-GPU mode ("mixed_gpus") needs.
     - AMD GPU (HIP) lead + NVIDIA card: compiles the CUDA build in build-cuda/ (and for GLM, build-hip/maya-glm-helper).
     - NVIDIA card (CUDA) lead + AMD GPU (NemoChonk): compiles the HIP build in build-hip/.
     Returns True when no partner rebuild was needed or the rebuild succeeded; returns False when a required/stale
     partner build could not be compiled (missing toolchain or build failure) so the current launch skips stale binaries.
     Explicit `--mixed-gpus off` (or any off value) skips partner detection and building."""
     global BUILD, STAMP, EXE, DS4_EXE, MM3_EXE, HY4_EXE, IK2_EXE, LING_EXE, QWEN4_EXE, NEMOCHONK_EXE
-    if WIN or target not in mixed_targets():
+    if target not in mixed_targets():
         return True
     if mixed_gpus_is_off(getattr(a, "mixed_gpus", None)):
         return True
@@ -4876,7 +4876,8 @@ def mixed_builds(a, pc, llama: Path, target: str, quiet: bool = False) -> bool:
         hip_exe = hip_dir / Path(exe_for_target(target)).name
         takes = HIP_ARCHS + HIP_ARCHS_UNVALIDATED + HIP_ARCHS_WAVE64
         try:
-            amd = [g for g in (S.amd_gpus() or []) if g.get("arch") in takes]
+            amd = [g for g in ((S.amd_gpus(installed_hip_info()) if WIN else S.amd_gpus()) or [])
+                   if g.get("arch") in takes]
         except Exception:  # noqa: BLE001 - no AMD GPU / KFD: none
             amd = []
         if not amd:
@@ -4899,24 +4900,60 @@ def mixed_builds(a, pc, llama: Path, target: str, quiet: bool = False) -> bool:
             if not quiet:
                 ok(f"the AMD GPU's engine already compiled: {hip_exe}")
             return True
-        rocm_root = next((Path(r) for r in (hip_meta.get("rocm"), os.environ.get("ROCM_PATH"),
-                                            "/opt/rocm", "/usr")
-                          if r and hip_clang(Path(r)) is not None), None)
+        if WIN:
+            cands = []
+            if hip_meta.get("rocm"):
+                cands.append(str(hip_meta["rocm"]))
+            for k_ in ("ROCM_PATH", "HIP_PATH"):
+                if os.environ.get(k_):
+                    cands.append(os.environ[k_])
+            base = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "AMD" / "ROCm"
+            try:
+                cands += [str(p) for p in sorted(base.glob("[0-9]*"),
+                           key=lambda p: [int(x) for x in re.findall(r"\d+", p.name)], reverse=True)]
+            except OSError:
+                pass
+            sdk = rocm_sdk()
+            if sdk is not None:   # already installed (no rocm-sdk init / path query that could unpack gigabytes)
+                try:
+                    site = rocm_sdk_site(sdk)
+                    for cand in (site / "_rocm_sdk_devel", site):
+                        if cand.is_dir():
+                            cands.append(str(cand))
+                            break
+                except OSError:
+                    pass
+            vcvars_ok = S.find_vcvars(cuda=False) is not None
+            rocm_root = next((Path(r) for r in cands
+                              if r and hip_clang(Path(r)) is not None), None)
+        else:
+            vcvars_ok = True
+            rocm_root = next((Path(r) for r in (hip_meta.get("rocm"), os.environ.get("ROCM_PATH"),
+                                                "/opt/rocm", "/usr")
+                              if r and hip_clang(Path(r)) is not None), None)
         if rocm_root is None:
             warn("this PC also has an AMD GPU, but no ROCm/HIP compiler was found: NemoChonk runs on the NVIDIA "
                  f"card alone (install ROCm and run {ME} --backend hip --setup --model nemochonk for both GPUs)")
             return False
+        if WIN and not vcvars_ok:
+            warn("this PC also has an AMD GPU and ROCm, but Visual Studio Build Tools (the C++ compiler ROCm's "
+                 f"clang needs) were not found: NemoChonk runs on the NVIDIA card alone (install Visual Studio Build "
+                 f"Tools and run {ME} --backend hip --setup --model nemochonk for both GPUs)")
+            return False
         say("  This PC also has an AMD GPU (" + ", ".join(gpu_label(g) for g in amd) + "): compiling its HIP engine "
             "too, so NemoChonk can use both GPUs")
+        ext = ".exe" if WIN else ""
         old = (BUILD, STAMP, EXE, DS4_EXE, MM3_EXE, HY4_EXE, IK2_EXE, LING_EXE, QWEN4_EXE, NEMOCHONK_EXE)
         BUILD, STAMP = hip_dir, hip_dir / "MAYA-BUILD.json"
         EXE, DS4_EXE, MM3_EXE, HY4_EXE, IK2_EXE, LING_EXE, QWEN4_EXE, NEMOCHONK_EXE = (
-            BUILD / "maya", BUILD / "maya-ds4", BUILD / "maya-mm3", BUILD / "maya-hy4", BUILD / "maya-ik2",
-            BUILD / "maya-ling", BUILD / "maya-qwen4moe", BUILD / "maya-nemochonk")
+            BUILD / ("maya" + ext), BUILD / ("maya-ds4" + ext), BUILD / ("maya-mm3" + ext),
+            BUILD / ("maya-hy4" + ext), BUILD / ("maya-ik2" + ext), BUILD / ("maya-ling" + ext),
+            BUILD / ("maya-qwen4moe" + ext), BUILD / ("maya-nemochonk" + ext))
         try:
             BUILD.mkdir(parents=True, exist_ok=True)
             hip_pc = {"backend": "hip", "rocm": str(rocm_root), "archs": amd_archs,
-                      "gpus": [{"index": g["index"]} for g in amd]}
+                      "gpus": [{"index": g["index"]} for g in amd],
+                      **({"rocm_bin": str(rocm_root / "bin")} if WIN else {})}
             compile_engine_hip(hip_pc, llama, src, target=target)
             return True
         except SystemExit:
@@ -4975,11 +5012,13 @@ def mixed_builds(a, pc, llama: Path, target: str, quiet: bool = False) -> bool:
             return False
     if not need_cuda:
         return True
+    ext = ".exe" if WIN else ""
     old = (BUILD, STAMP, EXE, DS4_EXE, MM3_EXE, HY4_EXE, IK2_EXE, LING_EXE, QWEN4_EXE, NEMOCHONK_EXE)
     BUILD, STAMP = cuda_dir, cuda_dir / "MAYA-BUILD.json"
     EXE, DS4_EXE, MM3_EXE, HY4_EXE, IK2_EXE, LING_EXE, QWEN4_EXE, NEMOCHONK_EXE = (
-        BUILD / "maya", BUILD / "maya-ds4", BUILD / "maya-mm3", BUILD / "maya-hy4", BUILD / "maya-ik2",
-        BUILD / "maya-ling", BUILD / "maya-qwen4moe", BUILD / "maya-nemochonk")
+        BUILD / ("maya" + ext), BUILD / ("maya-ds4" + ext), BUILD / ("maya-mm3" + ext),
+        BUILD / ("maya-hy4" + ext), BUILD / ("maya-ik2" + ext), BUILD / ("maya-ling" + ext),
+        BUILD / ("maya-qwen4moe" + ext), BUILD / ("maya-nemochonk" + ext))
     try:
         nvcc, hc = toolchain_for(archs, (a.nvcc if a else None) or cuda_meta.get("nvcc"),
                                  (a.host_compiler if a else None) or cuda_meta.get("host_compiler"))
@@ -5009,14 +5048,15 @@ def refresh_mixed_builds(cfg: dict) -> bool:
     pull) - only where a managed partner build exists and the config does not turn mixed_gpus off.
     Returns False when a stale managed partner build failed to refresh so this launch skips it."""
     fam = mixed_family(cfg)
-    if WIN or mixed_gpus_is_off(cfg.get("mixed_gpus")) or fam is None or cfg.get("mixed_exe"):
+    if mixed_gpus_is_off(cfg.get("mixed_gpus")) or fam is None or cfg.get("mixed_exe"):
         return True
+    ext = ".exe" if WIN else ""
     be = cfg.get("backend")
     if be == "cuda":
         if fam != "nemochonk":
             return True
         hip_dir = ROOT / "build-hip"
-        if not ((hip_dir / "MAYA-BUILD.json").exists() or (hip_dir / "maya-nemochonk").exists()):
+        if not ((hip_dir / "MAYA-BUILD.json").exists() or (hip_dir / ("maya-nemochonk" + ext)).exists()):
             return True
         meta = read_json(STAMP)
         pc = {"backend": "cuda", "gpus": [{"index": i} for i in (cfg.get("gpu") or [0])]}
@@ -5026,11 +5066,11 @@ def refresh_mixed_builds(cfg: dict) -> bool:
         return True
     target = {"deepseek": "maya-ds4", "qwen4moe": "maya-qwen4moe", "nemochonk": "maya-nemochonk"}.get(fam, "maya")
     cuda_dir = ROOT / "build-cuda"
-    if not ((cuda_dir / "MAYA-BUILD.json").exists() or (cuda_dir / target).exists()):
+    if not ((cuda_dir / "MAYA-BUILD.json").exists() or (cuda_dir / (target + ext)).exists()):
         return True
     meta = read_json(STAMP)
     if target == "maya" and (not meta.get("archs") or not meta.get("rocm")):
-        cuda_exe = cuda_dir / target
+        cuda_exe = cuda_dir / (target + ext)
         if cuda_exe.exists():
             src = S.source_hash(S.ENGINE_SOURCES)
             cuda_meta = read_json(cuda_dir / "MAYA-BUILD.json")
@@ -5038,7 +5078,8 @@ def refresh_mixed_builds(cfg: dict) -> bool:
                 return False
         return True
     pc = {"backend": "hip", "rocm": meta.get("rocm") or "", "archs": meta.get("archs") or [],
-          "gpus": [{"index": i} for i in (cfg.get("gpu") or [0])]}
+          "gpus": [{"index": i} for i in (cfg.get("gpu") or [0])],
+          **({"rocm_bin": str(Path(meta["rocm"]) / "bin")} if WIN and meta.get("rocm") else {})}
     return mixed_builds(None, pc, Path(meta.get("llama") or ROOT / "third_party/llama.cpp"),
                         target, quiet=True)
 
@@ -8445,7 +8486,7 @@ def mixed_close(eng) -> None:
 def mixed_family(cfg: dict) -> str | None:
     """Which two-GPU layout a config takes ("mixed_gpus"): "glm" (serve/glm_link.py: the NVIDIA card leads), "deepseek"
     (serve/mixed_gpus.py: the AMD GPU leads, the card computes experts for it), "nemochonk" (serve/mixed_gpus.py:
-    two-direction CUDA/HIP remote helper over /dev/shm), None: neither (other models)."""
+    two-direction CUDA/HIP remote helper over shared memory), None: neither (other models)."""
     if GL.is_glm(cfg):
         return "glm"
     fam = config_family(cfg)
@@ -8476,7 +8517,7 @@ def mixed_start_engine(c: dict):
 
 
 def set_nemochonk_mixed_gpus(cfg: dict, value: str | None) -> None:
-    """--mixed-gpus on|off into a NemoChonk config on CUDA or AMD HIP (two-direction remote helper over /dev/shm)."""
+    """--mixed-gpus on|off into a NemoChonk config on CUDA or AMD HIP (two-direction remote helper over shared memory)."""
     if value is None:
         return
     be = cfg.get("backend")
@@ -8496,7 +8537,7 @@ def set_nemochonk_mixed_gpus(cfg: dict, value: str | None) -> None:
     helper_be = "hip" if be == "cuda" else "cuda"
     helper_label = "AMD GPU" if helper_be == "hip" else "NVIDIA card"
     ok(f"two GPUs: on (--mixed-gpus; NemoChonk leads on the {lead_label}, the {helper_label} computes MoE experts "
-       "over /dev/shm; --mixed-gpus off turns it off)")
+       "over shared memory; --mixed-gpus off turns it off)")
     exe = Path(MG.helper_exe(cfg))
     if not exe.is_file():
         hint = (f"{ME} --setup --model nemochonk or {ME} --backend hip --setup --model nemochonk builds it"
@@ -8784,7 +8825,7 @@ def nvidia_beside() -> bool:
 
 def set_ds4_mixed_gpus(cfg: dict, value: str | None) -> None:
     """--mixed-gpus on|off|<layers> into a DeepSeek config on an AMD GPU: "mixed_gpus": true (or the layer count) or
-    false; left out: on by itself where an NVIDIA card and a CUDA build are found (Linux).  serve/mixed_gpus.py then
+    false; left out: on by itself where an NVIDIA card and a CUDA build are found.  serve/mixed_gpus.py then
     starts a CUDA engine on the NVIDIA card beside it for the first layers (sized from its free VRAM at each start) and
     watches both.  None: unchanged."""
     if value is None:
@@ -11661,7 +11702,7 @@ def write_config_ds4(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
     kept += keep_server_settings(cfg, old, a, ("fast_prefill", "mixed_gpus", "mixed_exe", "mixed_gpu", "mixed_mode"))
     set_fast_prefill(cfg, getattr(a, "fast_prefill", None))
     set_mixed_gpus(cfg, getattr(a, "mixed_gpus", None))
-    if hip and os.name != "nt" and "mixed_gpus" not in cfg and getattr(a, "mixed_gpus", None) is None and nvidia_beside():
+    if hip and "mixed_gpus" not in cfg and getattr(a, "mixed_gpus", None) is None and nvidia_beside():
         exe = Path(cfg.get("mixed_exe") or Path(cfg["exe"]).resolve().parents[1] / "build-cuda" / Path(cfg["exe"]).name)
         if exe.is_file():
             say("  two GPUs (experimental): this PC also has an NVIDIA card - the first start measures DeepSeek on the "
@@ -17162,12 +17203,12 @@ def main() -> int:
                     help="DeepSeek: fast prompt reading - long prompts read faster (the prompt skip as a per-layer "
                          "cone); answers can shift slightly, so it is off by default; kept in the config")
     ap.add_argument("--mixed-gpus", type=mixed_gpus_value, metavar="on|off|helper|split|LAYERS",
-                    help="experimental - DeepSeek, GLM or NemoChonk on mixed AMD + NVIDIA GPUs (Linux): on - both "
+                    help="experimental - DeepSeek, GLM or NemoChonk on mixed AMD + NVIDIA GPUs (Linux or Windows): on - both "
                          "GPUs, in the layout that suits the model (DeepSeek on AMD + NVIDIA: the NVIDIA card computes "
                          "the AMD GPU's most-used experts, or `split`: it runs the first layers - as many as its VRAM "
                          "holds, or LAYERS; GLM on AMD + NVIDIA: the NVIDIA card leads, the AMD GPU computes the other "
                          "experts; NemoChonk on CUDA or AMD HIP with the other vendor's GPU beside it: the selected "
-                         "backend leads and the partner GPU serves MoE experts over /dev/shm); off - the lead GPU "
+                         "backend leads and the partner GPU serves MoE experts over shared memory); off - the lead GPU "
                          "alone; not given - DeepSeek and GLM measure both on the first start and keep the faster "
                          "(GLM-5.3 744B: only with on; NemoChonk: no first-start speed comparison); answers can be "
                          "worded slightly differently from one GPU alone; kept in the config")
