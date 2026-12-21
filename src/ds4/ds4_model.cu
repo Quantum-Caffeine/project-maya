@@ -21931,7 +21931,8 @@ struct Model::Impl {
             std::fprintf(stderr, "ds4: helper CUDA%d prompt: %lld jobs, %lld expert-rows, launch %.1f ms, wait %.1f ms\n",
                          helper_id, hp.jobs, hp.rows, hp.launch_ms, hp.wait_ms);
         if (helper_st == nullptr) return;   // (helper_open's own failure: what it made, its flags maybe not)
-        if (helper_flags != nullptr) *(volatile unsigned*) (helper_flags + 2 * kRing) = 1u;
+        unsigned* hf = rh_serve ? (rh_base != nullptr ? (unsigned*) (rh_base + rh_off_flags) : nullptr) : helper_flags;
+        if (hf != nullptr) *(volatile unsigned*) (hf + 2 * kRing) = 1u;
         if (!helper_idle()) {
             std::fprintf(stderr, "ds4: helper CUDA%d: its stream did not finish - its memory kept\n", helper_id);
             helper_keep = true;
