@@ -75,6 +75,9 @@
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
 #if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -3630,6 +3633,9 @@ struct Model::Impl {
                 }
             }
         }
+        // (MAYA_MIXED_HELPER: the shared block is unmapped last - after every GPU stream and helper thread is done
+        //  with helper_flags/helper_res/reqs; helper_keep keeps it for a copy still in flight)
+        if (!helper_keep) rh_unmap();
     }
     std::vector<std::pair<void*, size_t>> host_maps;
     bool host_pinned = false;   // host_maps page-locked (chunk > 0, when the OS let them all be: #521)
@@ -21228,6 +21234,9 @@ struct Model::Impl {
             if (ok && rh_dout != nullptr)   // (MAYA_MIXED_HELPER hot: the sums out by DMA, then the flag)
                 ok = cudaMemcpyAsync(rh_hres + (size_t) slot * kWin * D, rh_dout, (size_t) T * D * 4, cudaMemcpyDeviceToHost, helper_st) == cudaSuccess;
             if (ok) signal_seq(helper_flags + kRing + slot, sq, helper_st);
+#if defined(_WIN32) && defined(MAYA_USE_HIP)
+            if (ok) (void) cudaStreamQuery(helper_st);
+#endif
             ok = ok && cudaGetLastError() == cudaSuccess;
         }
         cudaSetDevice(cur);

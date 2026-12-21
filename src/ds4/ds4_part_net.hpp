@@ -97,6 +97,9 @@ private:
     size_t bytes_ = 0, cap_ = 0;
     std::string name_;
     bool owner_ = false;
+#if defined(_WIN32)
+    void* map_handle_ = nullptr;
+#endif
 };
 
 // a payload written and read field by field
