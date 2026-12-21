@@ -1,10 +1,11 @@
 #pragma once
-// MAYA_GLM_EXPERT_HELPER=link: the GLM expert helper in a second program (Linux).  The lead (this engine, e.g. a CUDA
-// build on an NVIDIA card) keeps the trunk; its RAM tier lives in shared memory (memfd) that the helper program (e.g.
-// a HIP build on an AMD APU, maya-glm-helper) maps and registers with its own GPU, so the helper reads the experts it
-// owns in place - the same ownership, routing and answers as the in-process integrated helper, across two GPU
-// runtimes.  Requests and answers go through one shared control block: the input row, the plan (keys, weights) and
-// the result row, a sequence number each way (spin-wait).
+// MAYA_GLM_EXPERT_HELPER=link: the GLM expert helper in a second program (Linux or Windows).  The lead (this engine,
+// e.g. a CUDA build on an NVIDIA card) keeps the trunk; its RAM tier lives in shared memory (memfd on Linux, an
+// anonymous inheritable file mapping on Windows) that the helper program (e.g. a HIP build on an AMD APU or GPU,
+// maya-glm-helper) maps and registers with its own GPU, so the helper reads the experts it owns in place - the same
+// ownership, routing and answers as the in-process integrated helper, across two GPU runtimes.  Requests and answers
+// go through one shared control block: the input row, the plan (keys, weights) and the result row, a sequence number
+// each way (spin-wait).
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -16,13 +17,17 @@
 namespace maya::core::hlink {
 
 inline bool wanted() {
-#ifdef __linux__
+#if defined(__linux__) || defined(_WIN32)
     const char* h = std::getenv("MAYA_GLM_EXPERT_HELPER");
     return h != nullptr && std::strcmp(h, "link") == 0;
 #else
     return false;
 #endif
 }
+
+// A shared-block handle: a memfd on Linux, a file-mapping HANDLE on Windows.
+using Handle = intptr_t;
+constexpr Handle kInvalidHandle = -1;
 
 constexpr uint32_t kMagic = 0x4d474c4bu;   // "MGLK"
 constexpr int kMaxEmbd = 8192;
@@ -97,7 +102,7 @@ constexpr size_t win_out_off() { return win_x_off() + (size_t) kWinTokens * kMax
 
 struct alignas(64) Ctl {
     uint32_t magic;
-    uint32_t ready;                 // the helper program set it once its regions are mapped and registered
+    std::atomic<uint32_t> ready;    // the helper program set it once its regions are mapped and registered
     char pad0[56];
     std::atomic<uint32_t> req;      // the lead: the request's sequence (written last)
     char pad1[60];
@@ -125,19 +130,26 @@ struct alignas(64) Ctl {
     float out[kMaxEmbd];
     uint8_t stage[kStage];
 };
+static_assert(sizeof(std::atomic<uint32_t>) == 4, "Ctl's atomics must stay 4 bytes (shared across processes)");
+static_assert(alignof(Ctl) == 64, "Ctl must stay 64-byte aligned");
+static_assert(offsetof(Ctl, req) == 64 && offsetof(Ctl, rep) == 128, "Ctl's atomic fields must keep their layout");
 
-/// lead side: a shared, mapped block of `bytes` (memfd + mmap MAP_SHARED, every page faulted in); nullptr on failure.
-/// The caller registers it with its own runtime.
+/// lead side: a shared, mapped block of `bytes` (memfd + mmap MAP_SHARED on Linux, an anonymous inheritable file
+/// mapping on Windows; every page faulted in); nullptr on failure.  The caller registers it with its own runtime.
 void* shared_alloc(size_t bytes);
-/// the shared blocks made so far: base, bytes, memfd
-struct Block { void* base; size_t bytes; int fd; };
+/// unmaps a block returned by shared_alloc and closes its handle (safe no-op if not found)
+void shared_free(void* p);
+/// unmaps a view and closes its handle (the control block and the prompt exchange cleanup)
+void unmap_handle(void* p, size_t bytes, Handle h);
+/// the shared blocks made so far: base, bytes, handle
+struct Block { void* base; size_t bytes; Handle fd; };
 const std::vector<Block>& blocks();
-/// a fresh control block (memfd); its fd in fd
-Ctl* ctl_alloc(int& fd);
+/// a fresh control block (memfd / file mapping); its handle in fd
+Ctl* ctl_alloc(Handle& fd);
 /// whether [p, p + bytes) lies in one of the shared blocks (the helper program can read it in place)
 bool in_shared(const void* p, size_t bytes);
-/// lead side: the prompt exchange block (memfd, mapped, faulted in; not in blocks()); nullptr on failure
-void* xchg_alloc(size_t bytes, int& fd);
+/// lead side: the prompt exchange block (memfd / file mapping, mapped, faulted in; not in blocks()); nullptr on failure
+void* xchg_alloc(size_t bytes, Handle& fd);
 /// helper side: [host, host + bytes) is a block this process's GPU reads at its own address `dev` (the block's pages
 /// imported as buffers, not a registration of the host range); device_view: the GPU address standing for host
 /// pointer p, nullptr when p lies in no such block (the caller then asks its runtime, as before)

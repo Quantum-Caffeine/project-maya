@@ -2351,13 +2351,16 @@ bool Glm5Model::fast_setup(std::string& err) {
                 // MAYA_GLM_EXPERT_HELPER=link: the tier in shared memory, which the helper program maps too
                 if (maya::core::hlink::wanted()) {
                     const size_t bytes = (size_t) n * R.stride;
-                    if ((p = maya::core::hlink::shared_alloc(bytes)) != nullptr &&
-                        cudaHostRegister(p, bytes, cudaHostRegisterPortable | cudaHostRegisterMapped) == cudaSuccess) {
-                        R.registered = true;
-                        R.per_part = 0;
-                        break;
+                    if ((p = maya::core::hlink::shared_alloc(bytes)) != nullptr) {
+                        if (cudaHostRegister(p, bytes, cudaHostRegisterPortable | cudaHostRegisterMapped) == cudaSuccess) {
+                            R.registered = true;
+                            R.per_part = 0;
+                            break;
+                        }
+                        (void) cudaGetLastError();
+                        maya::core::hlink::shared_free(p);   // (no section handle or commit memory leaks)
+                        p = nullptr;
                     }
-                    cudaGetLastError();
                     err = "glm helper link: the shared RAM tier did not allocate or register";
                     return false;
                 }
@@ -5605,10 +5608,19 @@ void Glm5Model::fast_destroy() {
                      (unsigned long long) F->win_graphs.replays,
                      (unsigned long long) F->win_graphs.invalidations);
     F->win_graphs.clear();
-    for (auto& R : F->rc)
-        if (R.base && R.registered) numa_pinned_free(R.base, (size_t) R.n * R.stride);
-        else
+    for (auto& R : F->rc) {
+        if (R.base && R.registered) {
+            const size_t tier_bytes = (size_t) R.n * R.stride;
+            if (maya::core::hlink::in_shared(R.base, tier_bytes)) {
+                cudaHostUnregister(R.base);
+                maya::core::hlink::shared_free(R.base);
+            } else {
+                numa_pinned_free(R.base, tier_bytes);
+            }
+        } else {
             for (size_t i = 0; i < R.n_parts(); ++i) cudaFreeHost(R.part(i));
+        }
+    }
     for (auto& d : F->draining) cudaEventDestroy(d.ev);
     for (auto& m : F->bg) cudaEventDestroy(m.ev);
     for (auto e : F->ev_free) cudaEventDestroy(e);

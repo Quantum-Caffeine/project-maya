@@ -207,7 +207,12 @@ private:
     // the linked helper (a second program): its control block, its process, the last request's sequence
     bool link_ = false;
     hlink::Ctl* ctl_ = nullptr;
-    int ctl_fd_ = -1, child_ = -1;
+    hlink::Handle ctl_fd_ = hlink::kInvalidHandle;
+#ifdef _WIN32
+    void* child_proc_ = nullptr;
+#else
+    int child_ = -1;
+#endif
     uint32_t seq_ = 0;
     bool open_link(int n_embd, int n_ff, const std::vector<std::pair<void*, size_t>>& regions, std::string& err,
                    bool exl3 = false);
@@ -228,7 +233,8 @@ private:
     int lead_device_ = -1;
     hlink::PfLayout pf_lay_{0, 0};
     size_t pf_bytes_ = 0;
-    int pf_cap_ = 0, pf_fd_ = -1;
+    int pf_cap_ = 0;
+    hlink::Handle pf_fd_ = hlink::kInvalidHandle;
     bool pf_registered_ = false;
     // in-process async window call state
     int win_pend_T_ = 0, win_pend_experts_ = 0, win_pend_distinct_ = 0, win_pend_way_ = 0;

@@ -30,6 +30,18 @@
 #include <unistd.h>
 #include <thread>
 extern char** environ;
+#elif defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+#include <immintrin.h>   // _mm_pause
+#endif
+#include <thread>
 #endif
 
 namespace maya::core {
@@ -46,6 +58,33 @@ namespace {
 constexpr int64_t H = maya::kernels::cpu::H;
 constexpr int64_t FF = maya::kernels::cpu::FF;
 constexpr int64_t CAP = maya::kernels::cpu::MAXT * 10;
+
+#ifdef _WIN32
+// Standard Windows CommandLineToArgvW quoting: quote if empty or containing a space, tab or quote; backslashes
+// before a quote are doubled and the quote escaped, and trailing backslashes before the closing quote are doubled.
+std::string win_quote_arg(const std::string& arg) {
+    if (!arg.empty() && arg.find_first_of(" \t\"") == std::string::npos) return arg;
+    std::string out;
+    out.push_back('"');
+    size_t backslashes = 0;
+    for (char ch : arg) {
+        if (ch == '\\') {
+            ++backslashes;
+        } else if (ch == '"') {
+            out.append(backslashes * 2 + 1, '\\');
+            out.push_back('"');
+            backslashes = 0;
+        } else {
+            out.append(backslashes, '\\');
+            backslashes = 0;
+            out.push_back(ch);
+        }
+    }
+    out.append(backslashes * 2, '\\');
+    out.push_back('"');
+    return out;
+}
+#endif
 
 // Small enough to copy as one pinned buffer per layer. The kernels read the
 // individual arrays through pointers into the same device allocation.
@@ -1468,10 +1507,10 @@ void GlmExpertHelper::close() {
     plan_ = {};
 }
 
-// ---------------------------------------------------------------- the helper in a second program (Linux)
+// ---------------------------------------------------------------- the helper in a second program (Linux / Windows)
 bool GlmExpertHelper::open_link(int n_embd, int n_ff, const std::vector<std::pair<void*, size_t>>& regions,
                                 std::string& err, bool exl3) {
-#ifdef __linux__
+#if defined(__linux__) || defined(_WIN32)
     if (n_embd <= 0 || n_embd > hlink::kMaxEmbd || n_ff <= 0) {
         err = "GLM expert helper link: unsupported dimensions";
         return false;
@@ -1501,12 +1540,13 @@ bool GlmExpertHelper::open_link(int n_embd, int n_ff, const std::vector<std::pai
         err = "GLM expert helper link: the control block did not allocate";
         return false;
     }
-    std::vector<std::string> args = {exe, "--ctl", std::to_string(ctl_fd_)};
+    const auto fmt_h = [](hlink::Handle h) { return std::to_string((unsigned long long) (uintptr_t) h); };
+    std::vector<std::string> args = {exe, "--ctl", fmt_h(ctl_fd_)};
     double gb = 0;
     for (size_t i = 0; i < used.size(); ++i)
         if (used[i]) {
             args.push_back("--region");
-            args.push_back(std::to_string(blocks[i].fd) + ":" + std::to_string(blocks[i].bytes) + ":" +
+            args.push_back(fmt_h(blocks[i].fd) + ":" + std::to_string(blocks[i].bytes) + ":" +
                            std::to_string((uintptr_t) blocks[i].base));
             gb += blocks[i].bytes / 1073741824.0;
         }
@@ -1531,7 +1571,7 @@ bool GlmExpertHelper::open_link(int n_embd, int n_ff, const std::vector<std::pai
                     pf_dev_ = (uint8_t*) dp;
                     pf_cap_ = cap;
                     args.push_back("--xchg");
-                    args.push_back(std::to_string(pf_fd_) + ":" + std::to_string(xb) + ":" + std::to_string(cap));
+                    args.push_back(fmt_h(pf_fd_) + ":" + std::to_string(xb) + ":" + std::to_string(cap));
                 } else {
                     std::fprintf(stderr, "glm helper link: prompt exchange (%d tokens): %s: %s - prompts stream as before\n",
                                  cap, pf_registered_ ? "get device pointer" : "register", cudaGetErrorString(rc));
@@ -1541,6 +1581,56 @@ bool GlmExpertHelper::open_link(int n_embd, int n_ff, const std::vector<std::pai
             }
         }
     }
+#ifdef _WIN32
+    // The helper watches its parent through a duplicated, inheritable process handle (--parent): it ends when the
+    // lead does, without relying on the control block.
+    HANDLE parent_h = nullptr;
+    if (!DuplicateHandle(GetCurrentProcess(), GetCurrentProcess(), GetCurrentProcess(), &parent_h, SYNCHRONIZE, TRUE,
+                         0)) {
+        err = "GLM expert helper link: could not duplicate the parent process handle";
+        close_link();
+        return false;
+    }
+    args.push_back("--parent");
+    args.push_back(fmt_h((hlink::Handle) (uintptr_t) parent_h));
+    std::string cmd;
+    for (size_t i = 0; i < args.size(); ++i) {
+        if (i != 0) cmd.push_back(' ');
+        cmd += win_quote_arg(args[i]);
+    }
+    STARTUPINFOA si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    const BOOL spawned = CreateProcessA(nullptr, cmd.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &si, &pi);
+    const DWORD spawn_err = spawned ? 0 : GetLastError();
+    CloseHandle(parent_h);   // (the child holds its inherited copy)
+    if (!spawned) {
+        err = std::string("GLM expert helper link: could not start ") + exe + " (CreateProcess error " +
+              std::to_string((unsigned long) spawn_err) + ")";
+        close_link();
+        return false;
+    }
+    CloseHandle(pi.hThread);
+    child_proc_ = pi.hProcess;
+    link_ = true;
+    device_ = kLinkDevice;
+    integrated_ = true;   // (it reads the shared RAM tier in place: the integrated helper's ownership rules)
+    n_embd_ = n_embd;
+    n_ff_ = n_ff;
+    prof_ = std::getenv("MAYA_GLM_PROF") != nullptr;
+    std::fprintf(stderr, "glm helper link: started %s (pid %lu) over %.2f GB of shared RAM tier\n", exe,
+                 (unsigned long) pi.dwProcessId, gb);
+    // its registration of the shared tier takes a while (tens of GB): wait for ready, or its end
+    for (;;) {
+        if (ctl_->ready.load(std::memory_order_acquire) != 0) break;
+        if (WaitForSingleObject((HANDLE) child_proc_, 0) != WAIT_TIMEOUT) {
+            err = "GLM expert helper link: the helper program ended while starting";
+            close();
+            return false;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+#else
     std::vector<char*> argv;
     for (auto& a : args) argv.push_back(a.data());
     argv.push_back(nullptr);
@@ -1560,7 +1650,7 @@ bool GlmExpertHelper::open_link(int n_embd, int n_ff, const std::vector<std::pai
     std::fprintf(stderr, "glm helper link: started %s (pid %d) over %.2f GB of shared RAM tier\n", exe, child_, gb);
     // its registration of the shared tier takes a while (tens of GB): wait for ready, or its end
     for (;;) {
-        if (__atomic_load_n(&ctl_->ready, __ATOMIC_ACQUIRE) != 0) break;
+        if (ctl_->ready.load(std::memory_order_acquire) != 0) break;
         int st = 0;
         if (waitpid(child_, &st, WNOHANG) == child_) {
             child_ = -1;
@@ -1570,6 +1660,7 @@ bool GlmExpertHelper::open_link(int n_embd, int n_ff, const std::vector<std::pai
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
+#endif
     ctl_->op = hlink::kOpen;
     ctl_->a = n_embd;
     ctl_->b = n_ff;
@@ -1596,13 +1687,17 @@ bool GlmExpertHelper::open_link(int n_embd, int n_ff, const std::vector<std::pai
     (void) n_ff;
     (void) regions;
     (void) exl3;
-    err = "GLM expert helper link: Linux only";
+    err = "GLM expert helper link: Linux and Windows only";
     return false;
 #endif
 }
 
 bool GlmExpertHelper::link_post(std::string& err) {
+#ifdef _WIN32
+    if (ctl_ == nullptr || child_proc_ == nullptr) {
+#else
     if (ctl_ == nullptr || child_ < 0) {
+#endif
         err = "GLM expert helper link: the helper program is gone";
         return false;
     }
@@ -1611,7 +1706,7 @@ bool GlmExpertHelper::link_post(std::string& err) {
 }
 
 bool GlmExpertHelper::link_wait(std::string& err) {
-#ifdef __linux__
+#if defined(__linux__) || defined(_WIN32)
     if (ctl_ == nullptr) {
         err = "GLM expert helper link: not open";
         return false;
@@ -1619,16 +1714,27 @@ bool GlmExpertHelper::link_wait(std::string& err) {
     for (uint64_t spin = 0;; ++spin) {
         if (ctl_->rep.load(std::memory_order_acquire) == seq_) break;
         if ((spin & 0xffff) == 0xffff) {
+#ifdef _WIN32
+            if (child_proc_ == nullptr || WaitForSingleObject((HANDLE) child_proc_, 0) != WAIT_TIMEOUT) {
+                err = "GLM expert helper link: the helper program ended";
+                return false;
+            }
+#else
             int st = 0;
             if (child_ < 0 || waitpid(child_, &st, WNOHANG) == child_) {
                 child_ = -1;
                 err = "GLM expert helper link: the helper program ended";
                 return false;
             }
+#endif
             if (spin > (1ull << 22)) std::this_thread::yield();
         }
-#if defined(__x86_64__)
+#if defined(__x86_64__) || defined(_M_X64)
+#if defined(_MSC_VER)
+        _mm_pause();
+#else
         __builtin_ia32_pause();
+#endif
 #endif
     }
     if (ctl_->status != 0) {
@@ -1638,21 +1744,20 @@ bool GlmExpertHelper::link_wait(std::string& err) {
     }
     return true;
 #else
-    err = "GLM expert helper link: Linux only";
+    err = "GLM expert helper link: Linux and Windows only";
     return false;
 #endif
 }
 
 void GlmExpertHelper::close_link_prompt() {
-#ifdef __linux__
+#if defined(__linux__) || defined(_WIN32)
     if (pf_registered_) cudaHostUnregister(pf_);
-    if (pf_ != nullptr) munmap(pf_, pf_bytes_);
-    if (pf_fd_ >= 0) ::close(pf_fd_);
+    hlink::unmap_handle(pf_, pf_bytes_, pf_fd_);
 #endif
     pf_ = pf_dev_ = nullptr;
     pf_bytes_ = 0;
     pf_cap_ = 0;
-    pf_fd_ = -1;
+    pf_fd_ = hlink::kInvalidHandle;
     pf_registered_ = false;
 }
 
@@ -1676,13 +1781,27 @@ void GlmExpertHelper::close_link() {
             child_ = -1;
         }
     }
-    if (ctl_ != nullptr) munmap(ctl_, sizeof(hlink::Ctl));
-    if (ctl_fd_ >= 0) ::close(ctl_fd_);
+#elif defined(_WIN32)
+    if (ctl_ != nullptr && child_proc_ != nullptr) {
+        ctl_->op = hlink::kQuit;
+        ctl_->req.store(++seq_, std::memory_order_release);
+        if (WaitForSingleObject((HANDLE) child_proc_, 5000) == WAIT_TIMEOUT) {
+            TerminateProcess((HANDLE) child_proc_, 1);
+            WaitForSingleObject((HANDLE) child_proc_, 5000);
+        }
+        CloseHandle((HANDLE) child_proc_);
+        child_proc_ = nullptr;
+    }
 #endif
+    hlink::unmap_handle(ctl_, sizeof(hlink::Ctl), ctl_fd_);
     close_link_prompt();
     ctl_ = nullptr;
-    ctl_fd_ = -1;
+    ctl_fd_ = hlink::kInvalidHandle;
+#ifdef _WIN32
+    child_proc_ = nullptr;
+#else
     child_ = -1;
+#endif
     link_ = false;
     integrated_ = false;
 }
