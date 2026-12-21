@@ -90,6 +90,11 @@ static inline void nc_win_prefetch_ranges(const void * const * ptrs, const size_
 #include <unistd.h>
 #endif
 
+#if defined(MAYA_USE_HIP) && defined(_WIN32) && !defined(hipHostRegisterReadOnly)
+#undef cudaHostRegisterReadOnly
+#define cudaHostRegisterReadOnly 0u
+#endif
+
 #include <algorithm>
 #include <atomic>
 #include <cctype>
@@ -18626,7 +18631,6 @@ __global__ void pack_rhelper_req_graph_kernel(const int32_t * __restrict__ rids,
     }
 }
 
-#if !defined(_WIN32)
 __global__ void rh_signal_done_u64_kernel(volatile uint64_t * __restrict__ done_seq, uint64_t seq,
                                           const uint32_t * __restrict__ bad_id_flag,
                                           volatile uint32_t * __restrict__ dead_flag) {
@@ -18808,7 +18812,6 @@ __global__ void rh_signal_done_graph_kernel(volatile uint64_t * __restrict__ don
         nc_sys_store_u64(done_seq, s);
     }
 }
-#endif
 
 #if defined(MAYA_USE_HIP)
 static double probe_pcie_zc_gbps(int dev_id, cudaStream_t st) {
@@ -40775,9 +40778,9 @@ int cuda_kv_convert_self_test(int device_id, std::ostream & out) {
 }
 
 int run_cuda_rhelper_serve(const model & m, const cuda_backend_options & opt, const std::string & shm_name) {
-#if defined(MAYA_USE_SYCL) || defined(_WIN32)
+#if defined(MAYA_USE_SYCL)
     (void) m; (void) opt; (void) shm_name;
-    throw error("rhelper-serve: cross-vendor remote helper is supported on Linux CUDA and HIP builds only");
+    throw error("rhelper-serve: cross-vendor remote helper is supported on CUDA and HIP builds only");
 #else
     const hparams & hp = m.hp;
     const uint32_t n_layer = hp.n_layer;
@@ -41003,7 +41006,7 @@ int run_cuda_rhelper_serve(const model & m, const cuda_backend_options & opt, co
     udm.integrated   = integrated;
     udm.driver_free  = free_b0;
     udm.driver_total = tot_b0;
-#if defined(MAYA_USE_HIP)
+#if defined(MAYA_USE_HIP) && !defined(_WIN32)
     if (udm.integrated) {
         udm.vram_known = hip_sysfs_vram_info(dev_id, &udm.vram_total, &udm.vram_used);
     }
