@@ -7,6 +7,10 @@
 #endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 #pragma comment(lib, "ws2_32.lib")
 using sock_t = SOCKET;
 #define PART_BAD INVALID_SOCKET
@@ -282,16 +286,110 @@ bool Conn::recv_frame(uint32_t& op, std::vector<uint8_t>& out) {
 
 // ---- Shm
 #if defined(_WIN32)
-bool Shm::create(size_t, std::string& err) {
-    err = "shared memory between a front and a part: not on Windows yet";
-    return false;
+static bool shm_win_name(const std::string& name, std::string& win, std::string& err) {
+    if (name.size() < 2 || name[0] != '/' || name.find('/', 1) != std::string::npos ||
+        name.find('\\', 1) != std::string::npos) {
+        err = "a bad shared-memory name: " + name;
+        return false;
+    }
+    win = "Local\\" + name.substr(1);
+    return true;
 }
-bool Shm::open(const std::string&, size_t, std::string& err) {
-    err = "shared memory between a front and a part: not on Windows yet";
-    return false;
+bool Shm::create(size_t cap, std::string& err) {
+    close();
+    static std::atomic<unsigned> seq{0};
+    cap = (cap + 4095) & ~(size_t) 4095;
+    const size_t total = kHdr + 2 * cap;
+    name_ = "/maya-mixed-" + std::to_string((unsigned long long) GetCurrentProcessId()) + "-" +
+            std::to_string(seq.fetch_add(1));
+    std::string win_name;
+    if (!shm_win_name(name_, win_name, err)) {
+        name_.clear();
+        return false;
+    }
+    SetLastError(0);
+    HANDLE h = CreateFileMappingA(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, (DWORD) (total >> 32),
+                                  (DWORD) (total & 0xffffffffu), win_name.c_str());
+    const DWORD e = GetLastError();
+    if (h == nullptr) {
+        err = "CreateFileMapping " + win_name + ": error " + std::to_string(e);
+        name_.clear();
+        return false;
+    }
+    if (e == ERROR_ALREADY_EXISTS) {
+        CloseHandle(h);
+        err = "shared memory " + win_name + ": already exists";
+        name_.clear();
+        return false;
+    }
+    void* v = MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, total);
+    if (v == nullptr) {
+        err = "mapping the shared memory " + win_name + ": error " + std::to_string(GetLastError());
+        CloseHandle(h);
+        name_.clear();
+        return false;
+    }
+    map_handle_ = (void*) h;
+    p_ = (uint8_t*) v;
+    bytes_ = total;
+    cap_ = cap;
+    owner_ = true;
+    std::memset(p_, 0, kHdr);
+    return true;
 }
-void Shm::unlink() {}
-void Shm::close() {}
+bool Shm::open(const std::string& name, size_t cap, std::string& err) {
+    close();
+    std::string win_name;
+    if (!shm_win_name(name, win_name, err)) return false;
+    if ((cap & 4095) != 0) {
+        err = "a bad shared-memory name or size";
+        return false;
+    }
+    if (cap > (((size_t) -1) - kHdr) / 2) {
+        err = "a bad shared-memory size";
+        return false;
+    }
+    const size_t total = kHdr + 2 * cap;
+    HANDLE h = OpenFileMappingA(FILE_MAP_ALL_ACCESS, FALSE, win_name.c_str());
+    if (h == nullptr) {
+        err = "OpenFileMapping " + win_name + ": error " + std::to_string(GetLastError());
+        return false;
+    }
+    void* v = MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, total);
+    if (v == nullptr) {
+        err = "mapping the shared memory " + win_name + ": error " + std::to_string(GetLastError());
+        CloseHandle(h);
+        return false;
+    }
+    map_handle_ = (void*) h;
+    p_ = (uint8_t*) v;
+    bytes_ = total;
+    cap_ = cap;
+    name_ = name;
+    owner_ = false;
+    return true;
+}
+void Shm::unlink() {
+    if (owner_ && map_handle_ != nullptr) {
+        CloseHandle((HANDLE) map_handle_);
+        map_handle_ = nullptr;
+    }
+    owner_ = false;
+}
+void Shm::close() {
+    unlink();
+    if (map_handle_ != nullptr) {
+        CloseHandle((HANDLE) map_handle_);
+        map_handle_ = nullptr;
+    }
+    if (p_ != nullptr) {
+        UnmapViewOfFile(p_);
+        p_ = nullptr;
+    }
+    bytes_ = cap_ = 0;
+    name_.clear();
+    owner_ = false;
+}
 #else
 static bool shm_map(const std::string& name, size_t bytes, bool make, uint8_t*& p, std::string& err) {
     const int fd = ::shm_open(name.c_str(), make ? O_CREAT | O_EXCL | O_RDWR : O_RDWR, 0600);

@@ -75,6 +75,10 @@
     RhHdr* rh_hdr = nullptr;
     RhJob* rh_jobs = nullptr;
     uint8_t* rh_bits = nullptr;   // [nl][n_exp]: 1 the helper's
+    bool rh_registered = false;
+#if defined(_WIN32)
+    void* rh_map_handle = nullptr;
+#endif
     size_t rh_off_flags = 0, rh_off_res = 0, rh_off_reqs = 0;
     std::string rh_name;
 
@@ -110,13 +114,113 @@
         off += al(R * (size_t) g.dim * 4);
         self->rh_off_end = off;
     }
-    bool rh_map(bool make, std::string& err) {
-#ifdef _WIN32
-        (void) make;
-        err = "a helper in another engine: Linux only";
-        return false;
+    void rh_unmap() {
+        if (rh_base != nullptr) {
+            if (rh_registered) {
+                (void) cudaHostUnregister(rh_base);
+                rh_registered = false;
+            }
+#if defined(_WIN32)
+            (void) UnmapViewOfFile(rh_base);
 #else
+            (void) ::munmap(rh_base, rh_bytes);
+#endif
+        }
+#if defined(_WIN32)
+        if (rh_map_handle != nullptr) {
+            (void) CloseHandle((HANDLE) rh_map_handle);
+            rh_map_handle = nullptr;
+        }
+#endif
+        rh_base = nullptr;
+        rh_bytes = 0;
+        rh_hdr = nullptr;
+        rh_jobs = nullptr;
+        rh_bits = nullptr;
+        rh_registered = false;
+        helper_flags = nullptr;
+        helper_res = nullptr;
+        reqs = nullptr;
+    }
+    bool rh_map(bool make, std::string& err) {
         rh_bytes = rh_size();
+#if defined(_WIN32)
+        if (rh_name.size() < 2 || rh_name[0] != '/' || rh_name.find('/', 1) != std::string::npos ||
+            rh_name.find('\\', 1) != std::string::npos) {
+            err = "a helper in another engine: a bad shared-memory name: " + rh_name;
+            return false;
+        }
+        const std::string win_name = "Local\\" + rh_name.substr(1);
+        const double t0 = now_ms();
+        HANDLE h = nullptr;
+        if (make) {
+            SetLastError(0);
+            h = CreateFileMappingA(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, (DWORD) (rh_bytes >> 32),
+                                   (DWORD) (rh_bytes & 0xffffffffu), win_name.c_str());
+            const DWORD e = GetLastError();
+            if (h == nullptr) {
+                err = "a helper in another engine: CreateFileMapping " + win_name + ": error " + std::to_string(e);
+                return false;
+            }
+            if (e == ERROR_ALREADY_EXISTS) {
+                CloseHandle(h);
+                err = "a helper in another engine: its shared memory already exists: " + win_name;
+                return false;
+            }
+        } else {
+            for (;;) {
+                h = OpenFileMappingA(FILE_MAP_ALL_ACCESS, FALSE, win_name.c_str());
+                if (h != nullptr) break;
+                const DWORD e = GetLastError();
+                if (now_ms() - t0 > 900000.0) {
+                    err = "a helper in another engine: OpenFileMapping " + win_name + ": error " + std::to_string(e);
+                    return false;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            }
+        }
+        void* v = MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, rh_bytes);
+        if (v == nullptr) {
+            err = "a helper in another engine: MapViewOfFile " + win_name + ": error " + std::to_string(GetLastError());
+            CloseHandle(h);
+            return false;
+        }
+        rh_map_handle = (void*) h;
+        rh_base = (uint8_t*) v;
+        rh_hdr = (RhHdr*) rh_base;
+        rh_jobs = (RhJob*) (rh_base + 4096);
+        rh_bits = rh_base + 4096 + ((sizeof(RhJob) * kRhJobs + 4095) & ~(size_t) 4095);
+        if (cudaHostRegister(rh_base, rh_bytes, cudaHostRegisterMapped | cudaHostRegisterPortable) != cudaSuccess) {
+            (void) cudaGetLastError();
+            rh_unmap();
+            err = "a helper in another engine: registering its shared memory with the GPU";
+            return false;
+        }
+        rh_registered = true;
+        if (make) {
+            std::memset(rh_base, 0, rh_off_reqs);
+            rh_hdr->nl = (unsigned) g.nl;
+            rh_hdr->n_exp = (unsigned) g.n_exp;
+            rh_hdr->dim = (unsigned) g.dim;
+            std::atomic_thread_fence(std::memory_order_release);
+            rh_hdr->magic = kRhMagic;
+        } else {
+            while (*(volatile unsigned*) &rh_hdr->magic != kRhMagic) {
+                if (now_ms() - t0 > 900000.0) {
+                    rh_unmap();
+                    err = "a helper in another engine: no helper";
+                    return false;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            }
+            if (rh_hdr->nl != (unsigned) g.nl || rh_hdr->n_exp != (unsigned) g.n_exp || rh_hdr->dim != (unsigned) g.dim) {
+                rh_unmap();
+                err = "a helper in another engine: it loaded another model";
+                return false;
+            }
+        }
+        return true;
+#else
         if (make) ::shm_unlink(rh_name.c_str());   // (a stale block of an engine that ended)
         int fd = -1;
         const double t0 = now_ms();
@@ -156,9 +260,11 @@
         rh_bits = rh_base + 4096 + ((sizeof(RhJob) * kRhJobs + 4095) & ~(size_t) 4095);
         if (cudaHostRegister(rh_base, rh_bytes, cudaHostRegisterMapped | cudaHostRegisterPortable) != cudaSuccess) {
             (void) cudaGetLastError();
+            rh_unmap();
             err = "a helper in another engine: registering its shared memory with the GPU";
             return false;
         }
+        rh_registered = true;
         if (make) {
             std::memset(rh_base, 0, rh_off_reqs);
             rh_hdr->nl = (unsigned) g.nl;
@@ -169,12 +275,14 @@
         } else {
             while (*(volatile unsigned*) &rh_hdr->magic != kRhMagic) {
                 if (now_ms() - t0 > 900000.0) {
+                    rh_unmap();
                     err = "a helper in another engine: no helper";
                     return false;
                 }
                 ::usleep(100000);
             }
             if (rh_hdr->nl != (unsigned) g.nl || rh_hdr->n_exp != (unsigned) g.n_exp || rh_hdr->dim != (unsigned) g.dim) {
+                rh_unmap();
                 err = "a helper in another engine: it loaded another model";
                 return false;
             }
@@ -280,6 +388,9 @@
         CK(cudaMemcpy2DAsync(&h->x[0][0], kMaxDim * 4, &rh_dreq->x[0][0], kMaxDim * 4, (size_t) g.dim * 4, (size_t) T,
                              cudaMemcpyDeviceToHost, s));
         CK(cudaMemcpyAsync(&h->seq, &rh_dreq->seq, 4, cudaMemcpyDeviceToHost, s));
+#if defined(_WIN32) && defined(MAYA_USE_HIP)
+        (void) cudaStreamQuery(s);
+#endif
         return true;
     }
     bool rh_resp_in(int slot, int T, cudaStream_t s, std::string& err) {   // (after the wait for its seq) the flags, the rows
@@ -320,6 +431,9 @@
     }
     bool rh_help_in(int slot, unsigned sq, int T, cudaStream_t s, std::string& err) {
         wait_seq(helper_flags + kRing + slot, sq, s);
+#if defined(_WIN32) && defined(MAYA_USE_HIP)
+        (void) cudaStreamQuery(s);
+#endif
         const float* y = helper_res + (size_t) slot * kWin * (size_t) g.dim;
         CK(cudaMemcpy2DAsync(&rh_dresp->part[0][0], kMaxDim * 4, y, (size_t) g.dim * 4, (size_t) g.dim * 4, (size_t) T,
                              cudaMemcpyHostToDevice, s));
@@ -678,6 +792,10 @@
     double rh_pserve_ms = 0;
     void rh_lead_end() {
         if (rh_hdr == nullptr) return;
+        if (!rh_lead) {   // (the helper engine: no lead stats, and helper_flags is a device address there)
+            rh_hdr->quit = 1;
+            return;
+        }
         helper_cmp_end();
         std::fprintf(stderr, "ds4: helper engine: the service thread waited %.1f ms for its answers, %lld experts "
                              "theirs, %lld of its own (CPU lane)\n", st.helper_ms, (long long) st.helper_experts,
@@ -688,6 +806,8 @@
                          rh_pall > 0 ? 100.0 * (double) rh_prows / (double) rh_pall : 0.0, rh_pwait_ms, rh_plate);
         rh_hdr->quit = 1;
         if (helper_flags != nullptr) *(volatile unsigned*) (helper_flags + 2 * kRing) = 1u;
+        // (the block stays mapped: the lead's GPU may still wait on helper_flags/read helper_res; ~Impl unmaps it
+        //  after every stream and thread is done)
     }
 
     // (the helper engine, DS4_RHELPER_TIME) its GPU's time a job: after the take (the request in), after the sums
@@ -864,5 +984,6 @@
 #ifndef _WIN32
         ::shm_unlink(rh_name.c_str());
 #endif
+        rh_unmap();
         return true;
     }
