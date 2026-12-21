@@ -17,7 +17,15 @@
 #include <thread>
 #include <vector>
 
-#if !defined(_WIN32)
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -27,6 +35,25 @@
 namespace {
 
 int g_fail = 0;
+
+long test_pid() {
+#if defined(_WIN32)
+    return static_cast<long>(GetCurrentProcessId());
+#else
+    return static_cast<long>(::getpid());
+#endif
+}
+
+std::string test_tmp_dir() {
+#if defined(_WIN32)
+    const char * t = std::getenv("TEMP");
+    if (!t || !*t) { t = std::getenv("TMP"); }
+    if (!t || !*t) { t = "."; }
+    return std::string(t);
+#else
+    return std::string("/tmp");
+#endif
+}
 
 void check(bool cond, const char * msg) {
     if (!cond) {
@@ -317,15 +344,16 @@ void test_cold_zero_remote_hit_and_private_2numa_recompute() {
     check(max_diff <= 1e-5f, "2-NUMA-part private failover recompute matches single-socket reference with zero race");
 }
 
-#if !defined(_WIN32)
-void test_posix_shm_hardening() {
-    const std::string base = "/maya-nc-test-rh-" + std::to_string((long long) ::getpid());
+void test_shm_hardening() {
+    const std::string base = "/maya-nc-test-rh-" + std::to_string(test_pid());
     const uint32_t n_layer = 4u, n_exp = 16u, L = 64u, k = 4u, max_T = 8u;
 
     // 1. Collision rejection: second open_lead on same name must fail WITHOUT unlinking the first object!
     {
         const std::string nm = base + "-coll";
+#if !defined(_WIN32)
         ::shm_unlink(nm.c_str());
+#endif
         nc::NcRhRegion lead1, lead2, helper;
         std::string err;
         check(lead1.open_lead(nm, n_layer, n_exp, L, k, max_T, true, nc::NC_RH_MODE_COLD, err),
@@ -349,6 +377,7 @@ void test_posix_shm_hardening() {
         lead1.close();
     }
 
+#if !defined(_WIN32)
     // 2. Reject group/other permission bits on attach
     {
         const std::string nm = base + "-perm";
@@ -368,10 +397,50 @@ void test_posix_shm_hardening() {
         check(err.find("permission") != std::string::npos, "perm error mentions permission");
         lead.close();
     }
+#endif
 
     // 3. Reject unexpected larger SHM size (and truncated size)
     {
         const std::string nm = base + "-big";
+#if defined(_WIN32)
+        // Windows: build a raw Local\ section with a valid header but oversized section and confirm rejection.
+        nc::NcRhRegion lead_ref, helper;
+        std::string err;
+        check(lead_ref.open_lead(nm + "-ref", n_layer, n_exp, L, k, max_T, false, nc::NC_RH_MODE_COLD, err),
+              "open_lead reference for oversize test succeeds");
+        const size_t big_bytes = lead_ref.bytes + 4096u;
+        const std::string win_nm = "Local\\" + nm.substr(1u);
+        const uint64_t big_u64 = static_cast<uint64_t>(big_bytes);
+        HANDLE h = CreateFileMappingA(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE,
+                                      static_cast<DWORD>(big_u64 >> 32),
+                                      static_cast<DWORD>(big_u64 & 0xFFFFFFFFull), win_nm.c_str());
+        check(h != nullptr, "raw oversize CreateFileMappingA succeeds");
+        if (h != nullptr) {
+            const size_t hdr_page = nc::NcRhRegion::align_page(sizeof(nc::NcRhHdr));
+            void * p = MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0u, 0u, hdr_page);
+            check(p != nullptr, "raw oversize MapViewOfFile succeeds");
+            if (p != nullptr) {
+                std::memset(p, 0, hdr_page);
+                nc::NcRhHdr * hdr = reinterpret_cast<nc::NcRhHdr *>(p);
+                hdr->version = nc::kNcRhVersion;
+                hdr->n_layer = n_layer;
+                hdr->n_exp   = n_exp;
+                hdr->L       = L;
+                hdr->k       = k;
+                hdr->max_T   = max_T;
+                hdr->has_mtp = 0u;
+                hdr->mode    = nc::NC_RH_MODE_COLD;
+                std::atomic_thread_fence(std::memory_order_release);
+                hdr->magic = nc::kNcRhMagic;
+                check(!helper.open_helper(nm, n_layer, n_exp, L, k, 1, err),
+                      "open_helper rejects unexpected larger SHM size");
+                check(err.find("size mismatch") != std::string::npos, "oversize error mentions size mismatch");
+                (void) UnmapViewOfFile(p);
+            }
+            (void) CloseHandle(h);
+        }
+        lead_ref.close();
+#else
         ::shm_unlink(nm.c_str());
         nc::NcRhRegion lead, helper;
         std::string err;
@@ -387,17 +456,19 @@ void test_posix_shm_hardening() {
               "open_helper rejects unexpected larger SHM size");
         check(err.find("size mismatch") != std::string::npos, "oversize error mentions size mismatch");
         lead.close();
+#endif
     }
 
-    // 4. Reject invalid SHM names with extra slashes
+    // 4. Reject invalid SHM names with extra slashes or backslashes
     {
         nc::NcRhRegion r;
         std::string err;
         check(!r.open_lead("/sub/dir", n_layer, n_exp, L, k, max_T, false, nc::NC_RH_MODE_COLD, err),
               "invalid SHM name with slash rejected");
+        check(!r.open_lead("/sub\\dir", n_layer, n_exp, L, k, max_T, false, nc::NC_RH_MODE_COLD, err),
+              "invalid SHM name with backslash rejected");
     }
 }
-#endif
 
 void test_sequence_skip_single_base_and_cancellation() {
     // 1. 2-job jump (1 -> 3) in pass step must report protocol error (not accept overwritten slot 0)
@@ -1116,14 +1187,13 @@ void test_profile_snapshot_and_helper_allocation() {
               "snapshot/order disagreement falls back to exact proportional allocation");
     }
 
-#if !defined(_WIN32)
     // 7. End-to-end SHM snapshot + NCEPROF1 custom-file load/equality check (including MTP row)
     {
         const uint32_t n_layer = 2u, n_exp = 8u, L = 64u, k = 2u, max_T = 4u;
         const uint32_t total_layers = n_layer + 1u;
-        const std::string shm_nm = "/nc_rh_prof_" + std::to_string(::getpid());
-        const std::string prof_a = "/tmp/nc_rh_test_prof_a_" + std::to_string(::getpid()) + ".nc_eprof";
-        const std::string prof_b = "/tmp/nc_rh_test_prof_b_" + std::to_string(::getpid()) + ".nc_eprof";
+        const std::string shm_nm = "/nc_rh_prof_" + std::to_string(test_pid());
+        const std::string prof_a = test_tmp_dir() + "/nc_rh_test_prof_a_" + std::to_string(test_pid()) + ".nc_eprof";
+        const std::string prof_b = test_tmp_dir() + "/nc_rh_test_prof_b_" + std::to_string(test_pid()) + ".nc_eprof";
 
         auto write_eprof = [&](const std::string & p, const std::vector<std::vector<uint64_t>> & rows) {
             std::ofstream f(p, std::ios::binary | std::ios::trunc);
@@ -1179,7 +1249,6 @@ void test_profile_snapshot_and_helper_allocation() {
         std::remove(prof_a.c_str());
         std::remove(prof_b.c_str());
     }
-#endif
 }
 
 }  // namespace
@@ -1193,9 +1262,7 @@ int main() {
     test_pack_channel_wrap_and_stale_private_flag();
     test_rejected_pass_not_overtaken_by_later_ack_and_lead_validation();
     test_profile_snapshot_and_helper_allocation();
-#if !defined(_WIN32)
-    test_posix_shm_hardening();
-#endif
+    test_shm_hardening();
     test_backend_source_invariants();
 
     if (g_fail != 0) {
