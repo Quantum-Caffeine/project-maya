@@ -1,8 +1,9 @@
 // maya-glm-helper: the GLM expert helper as a program of its own (MAYA_GLM_EXPERT_HELPER=link, glm_helper_link.hpp).
-// The lead engine starts it with the memfds of its control block and its shared RAM tier; this program maps them,
-// registers the tier with its own GPU (an AMD APU's: it then reads the experts in place) and serves the lead's
-// requests with GlmExpertHelper (integrated mode) until the lead quits or ends.  Linux only.
-//   maya-glm-helper --ctl FD --region FD:BYTES:LEAD_ADDRESS [--region ...]
+// The lead engine starts it with the shared-memory handles (memfd on Linux, an anonymous inheritable file mapping on
+// Windows) of its control block and its shared RAM tier; this program maps them, registers the tier with its own GPU
+// (an AMD APU's: it then reads the experts in place) and serves the lead's requests with GlmExpertHelper (integrated
+// mode) until the lead quits or ends.  Linux and Windows.
+//   maya-glm-helper --ctl HANDLE --region HANDLE:BYTES:LEAD_ADDRESS [--region ...] [--parent HANDLE]
 // MAYA_GLM_HELPER_DEVICE: this program's GPU (default 0).
 #include "maya/core/glm_helper_link.hpp"
 #include "maya/core/remote_experts.hpp"
@@ -19,6 +20,17 @@
 #ifdef __linux__
 #include <sys/mman.h>
 #include <unistd.h>
+#elif defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+#include <immintrin.h>   // _mm_pause
+#endif
 #endif
 
 namespace hl = maya::core::hlink;
@@ -146,41 +158,145 @@ bool import_block(int memfd, size_t bytes, int dev, uint8_t*& gpu, size_t& piece
 #endif
 
 int main(int argc, char** argv) {
-#ifndef __linux__
-    std::fprintf(stderr, "maya-glm-helper: Linux only\n");
+#if !defined(__linux__) && !defined(_WIN32)
+    std::fprintf(stderr, "maya-glm-helper: Linux and Windows only\n");
     return 2;
 #else
-    struct Region { int fd; size_t bytes; uintptr_t lead; uint8_t* mine; };
+    struct Region { hl::Handle handle; size_t bytes; uintptr_t lead; uint8_t* mine; };
     std::vector<Region> rs;
-    int ctl_fd = -1, xfd = -1, xcap = 0;
+    hl::Handle ctl_h = hl::kInvalidHandle, x_h = hl::kInvalidHandle;
+    int xcap = 0;
     unsigned long long xbytes = 0;
+#ifdef _WIN32
+    HANDLE parent_h = nullptr;
+#endif
     for (int i = 1; i + 1 < argc; i += 2) {
-        if (std::strcmp(argv[i], "--ctl") == 0) ctl_fd = std::atoi(argv[i + 1]);
-        else if (std::strcmp(argv[i], "--xchg") == 0) {   // the prompt exchange: FD:BYTES:CAP_TOKENS
-            if (std::sscanf(argv[i + 1], "%d:%llu:%d", &xfd, &xbytes, &xcap) != 3) xfd = -1;
-        }
-        else if (std::strcmp(argv[i], "--region") == 0) {
+        if (std::strcmp(argv[i], "--ctl") == 0) {
+#ifdef _WIN32
+            ctl_h = (hl::Handle) (uintptr_t) std::strtoull(argv[i + 1], nullptr, 10);
+#else
+            ctl_h = (hl::Handle) std::atoi(argv[i + 1]);
+#endif
+        } else if (std::strcmp(argv[i], "--xchg") == 0) {   // the prompt exchange: HANDLE:BYTES:CAP_TOKENS
+#ifdef _WIN32
+            unsigned long long h = 0;
+            if (std::sscanf(argv[i + 1], "%llu:%llu:%d", &h, &xbytes, &xcap) != 3) x_h = hl::kInvalidHandle;
+            else x_h = (hl::Handle) (uintptr_t) h;
+#else
+            int fd = -1;
+            if (std::sscanf(argv[i + 1], "%d:%llu:%d", &fd, &xbytes, &xcap) != 3) fd = -1;
+            x_h = (hl::Handle) fd;
+#endif
+        } else if (std::strcmp(argv[i], "--region") == 0) {
             Region r{};
             unsigned long long b = 0, l = 0;
-            if (std::sscanf(argv[i + 1], "%d:%llu:%llu", &r.fd, &b, &l) != 3) {
+#ifdef _WIN32
+            unsigned long long h = 0;
+            if (std::sscanf(argv[i + 1], "%llu:%llu:%llu", &h, &b, &l) != 3) {
                 std::fprintf(stderr, "maya-glm-helper: bad --region %s\n", argv[i + 1]);
                 return 2;
             }
+            r.handle = (hl::Handle) (uintptr_t) h;
+#else
+            int fd = -1;
+            if (std::sscanf(argv[i + 1], "%d:%llu:%llu", &fd, &b, &l) != 3) {
+                std::fprintf(stderr, "maya-glm-helper: bad --region %s\n", argv[i + 1]);
+                return 2;
+            }
+            r.handle = (hl::Handle) fd;
+#endif
             r.bytes = (size_t) b;
             r.lead = (uintptr_t) l;
             rs.push_back(r);
         }
+#ifdef _WIN32
+        else if (std::strcmp(argv[i], "--parent") == 0) {
+            parent_h = (HANDLE) (uintptr_t) std::strtoull(argv[i + 1], nullptr, 10);
+        }
+#endif
     }
-    if (ctl_fd < 0) {
-        std::fprintf(stderr, "usage: maya-glm-helper --ctl FD --region FD:BYTES:LEAD_ADDRESS ...\n");
+    if (ctl_h == hl::kInvalidHandle) {
+        std::fprintf(stderr, "usage: maya-glm-helper --ctl HANDLE --region HANDLE:BYTES:LEAD_ADDRESS ...\n");
         return 2;
     }
-    void* cp = mmap(nullptr, sizeof(hl::Ctl), PROT_READ | PROT_WRITE, MAP_SHARED, ctl_fd, 0);
-    if (cp == MAP_FAILED || ((hl::Ctl*) cp)->magic != hl::kMagic) {
+#ifdef _WIN32
+    void* cp = MapViewOfFile((HANDLE) (uintptr_t) ctl_h, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(hl::Ctl));
+    const bool ctl_mapped = cp != nullptr;
+#else
+    void* cp = mmap(nullptr, sizeof(hl::Ctl), PROT_READ | PROT_WRITE, MAP_SHARED, (int) ctl_h, 0);
+    const bool ctl_mapped = cp != MAP_FAILED;
+#endif
+    hl::Ctl* c = ctl_mapped ? (hl::Ctl*) cp : nullptr;
+    uint8_t* xchg = nullptr;
+    bool xchg_registered = false;
+    const auto cleanup = [&]() {
+        if (xchg != nullptr) {
+            if (xchg_registered) cudaHostUnregister(xchg);
+#ifdef _WIN32
+            UnmapViewOfFile(xchg);
+#else
+            munmap(xchg, (size_t) xbytes);
+#endif
+            xchg = nullptr;
+            xchg_registered = false;
+        }
+#ifdef _WIN32
+        if (x_h != hl::kInvalidHandle) {
+            CloseHandle((HANDLE) (uintptr_t) x_h);
+            x_h = hl::kInvalidHandle;
+        }
+        if (c != nullptr) {
+            UnmapViewOfFile(c);
+            c = nullptr;
+        }
+        if (ctl_h != hl::kInvalidHandle) {
+            CloseHandle((HANDLE) (uintptr_t) ctl_h);
+            ctl_h = hl::kInvalidHandle;
+        }
+        for (auto& r : rs) {
+            if (r.mine != nullptr) {
+                UnmapViewOfFile(r.mine);
+                r.mine = nullptr;
+            }
+            if (r.handle != hl::kInvalidHandle) {
+                CloseHandle((HANDLE) (uintptr_t) r.handle);
+                r.handle = hl::kInvalidHandle;
+            }
+        }
+        if (parent_h != nullptr) {
+            CloseHandle(parent_h);
+            parent_h = nullptr;
+        }
+#else
+        if (x_h != hl::kInvalidHandle) {
+            ::close((int) x_h);
+            x_h = hl::kInvalidHandle;
+        }
+        if (c != nullptr) {
+            munmap(c, sizeof(hl::Ctl));
+            c = nullptr;
+        }
+        if (ctl_h != hl::kInvalidHandle) {
+            ::close((int) ctl_h);
+            ctl_h = hl::kInvalidHandle;
+        }
+        for (auto& r : rs) {
+            if (r.mine != nullptr) {
+                munmap(r.mine, r.bytes);
+                r.mine = nullptr;
+            }
+            if (r.handle != hl::kInvalidHandle) {
+                ::close((int) r.handle);
+                r.handle = hl::kInvalidHandle;
+            }
+        }
+#endif
+    };
+    if (!ctl_mapped || c->magic != hl::kMagic) {
         std::fprintf(stderr, "maya-glm-helper: the control block did not map\n");
+        cleanup();
         return 3;
     }
-    hl::Ctl* c = (hl::Ctl*) cp;
     const char* dv = std::getenv("MAYA_GLM_HELPER_DEVICE");
     const int dev = dv != nullptr ? std::atoi(dv) : 0;
 #ifdef MAYA_USE_HIP
@@ -194,6 +310,7 @@ int main(int argc, char** argv) {
 #endif
     if (cudaSetDevice(dev) != cudaSuccess) {
         std::fprintf(stderr, "maya-glm-helper: GPU %d did not open\n", dev);
+        cleanup();
         return 4;
     }
     cudaDeviceProp prop{};
@@ -241,12 +358,21 @@ int main(int argc, char** argv) {
         return true;
     };
     for (auto& r : rs) {
-        void* p = mmap(nullptr, r.bytes, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, r.fd, 0);
+#ifdef _WIN32
+        void* p = MapViewOfFile((HANDLE) (uintptr_t) r.handle, FILE_MAP_ALL_ACCESS, 0, 0, r.bytes);
+        if (p == nullptr) {
+#else
+        void* p = mmap(nullptr, r.bytes, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, (int) r.handle, 0);
         if (p == MAP_FAILED) {
+#endif
             std::fprintf(stderr, "maya-glm-helper: a RAM-tier block (%.2f GB) did not map\n", r.bytes / 1073741824.0);
+            cleanup();
             return 5;
         }
+#ifndef _WIN32
         madvise(p, r.bytes, MADV_HUGEPAGE);
+#endif
+        r.mine = (uint8_t*) p;
         bool imported = false;
 #ifdef MAYA_HELPER_DMABUF
         if (prop.integrated)
@@ -254,7 +380,7 @@ int main(int argc, char** argv) {
             uint8_t* g = nullptr;
             size_t np = 0;
             std::string why;
-            imported = import_block(r.fd, r.bytes, dev, g, np, why);
+            imported = import_block((int) r.handle, r.bytes, dev, g, np, why);
             if (imported) {
                 hl::add_device_view(p, r.bytes, g);
                 std::fprintf(stderr, "maya-glm-helper: a %.2f GB RAM-tier block imported as %zu GPU buffers (not "
@@ -279,28 +405,45 @@ int main(int argc, char** argv) {
             cudaHostRegister(p, r.bytes, cudaHostRegisterPortable | cudaHostRegisterMapped) != cudaSuccess) {
             std::fprintf(stderr, "maya-glm-helper: GPU %d could not register a RAM-tier block (%.2f GB): %s\n", dev,
                          r.bytes / 1073741824.0, cudaGetErrorString(cudaGetLastError()));
+            cleanup();
             return 6;
         }
         if (!want_reg)
             std::fprintf(stderr, "maya-glm-helper: a %.2f GB RAM-tier block mapped, not registered (a discrete GPU: it "
                                  "uploads its experts)\n", r.bytes / 1073741824.0);
-        r.mine = (uint8_t*) p;
         regions.push_back({p, r.bytes});
         gb += r.bytes / 1073741824.0;
     }
     std::fprintf(stderr, "maya-glm-helper: GPU %d (%s) mapped %.2f GB of the lead's RAM tier in %.1f s\n", dev, prop.name,
                  gb, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
     // the prompt exchange (optional: without it the lead streams its prompts' experts as before)
-    uint8_t* xchg = nullptr;
-    if (xfd >= 0 && xbytes > 0) {
-        void* p = mmap(nullptr, (size_t) xbytes, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, xfd, 0);
+    if (x_h != hl::kInvalidHandle && xbytes > 0) {
+#ifdef _WIN32
+        void* p = MapViewOfFile((HANDLE) (uintptr_t) x_h, FILE_MAP_ALL_ACCESS, 0, 0, (size_t) xbytes);
+        const bool mapped = p != nullptr;
+#else
+        void* p = mmap(nullptr, (size_t) xbytes, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, (int) x_h, 0);
+        const bool mapped = p != MAP_FAILED;
+#endif
         // (registered, not imported: the prompt path's runtime calls take its addresses, which an imported range
         // the runtime does not know would refuse)
-        if (p != MAP_FAILED && cudaHostRegister(p, (size_t) xbytes, cudaHostRegisterPortable | cudaHostRegisterMapped) ==
-                                   cudaSuccess)
+        if (mapped && cudaHostRegister(p, (size_t) xbytes, cudaHostRegisterPortable | cudaHostRegisterMapped) ==
+                          cudaSuccess) {
             xchg = (uint8_t*) p;
-        else
+            xchg_registered = true;
+        } else {
             std::fprintf(stderr, "maya-glm-helper: the prompt exchange did not map (prompt calls will fail)\n");
+            if (mapped) {
+#ifdef _WIN32
+                UnmapViewOfFile(p);
+                CloseHandle((HANDLE) (uintptr_t) x_h);
+#else
+                munmap(p, (size_t) xbytes);
+                ::close((int) x_h);
+#endif
+                x_h = hl::kInvalidHandle;
+            }
+        }
     }
     const auto mine = [&](uint64_t lead, size_t bytes) -> const uint8_t* {
         for (const auto& r : rs) {
@@ -309,8 +452,10 @@ int main(int argc, char** argv) {
         }
         return nullptr;
     };
+#ifndef _WIN32
     const pid_t lead = getppid();
-    __atomic_store_n(&c->ready, 1u, __ATOMIC_RELEASE);
+#endif
+    c->ready.store(1u, std::memory_order_release);
     maya::core::GlmExpertHelper h;
     int n_embd = 0;
     uint32_t last = c->rep.load(std::memory_order_acquire);
@@ -319,13 +464,27 @@ int main(int argc, char** argv) {
         for (uint64_t spin = 0;; ++spin) {
             seq = c->req.load(std::memory_order_acquire);
             if (seq != last) break;
-            if ((spin & 0xffff) == 0xffff && getppid() != lead) {   // (the lead ended without a word)
+#ifdef _WIN32
+            if ((spin & 0xffff) == 0xffff && parent_h != nullptr &&
+                WaitForSingleObject(parent_h, 0) != WAIT_TIMEOUT) {   // (the lead ended without a word)
                 h.close();
+                cleanup();
                 return 0;
             }
+#else
+            if ((spin & 0xffff) == 0xffff && getppid() != lead) {   // (the lead ended without a word)
+                h.close();
+                cleanup();
+                return 0;
+            }
+#endif
             if (spin > (1ull << 24)) std::this_thread::sleep_for(std::chrono::microseconds(20));   // (idle a while)
-#if defined(__x86_64__)
+#if defined(__x86_64__) || defined(_M_X64)
+#if defined(_MSC_VER)
+            _mm_pause();
+#else
             __builtin_ia32_pause();
+#endif
 #endif
         }
         last = seq;
@@ -433,6 +592,7 @@ int main(int argc, char** argv) {
             h.close();
             c->status = 0;
             c->rep.store(seq, std::memory_order_release);
+            cleanup();
             return 0;
         default:
             ok = false;
