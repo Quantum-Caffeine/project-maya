@@ -1,5 +1,6 @@
 """serve/glm_link.py: a GLM config without "mixed_gpus" starts unchanged; with it, the CUDA lead + the HIP helper."""
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -8,12 +9,15 @@ from unittest import mock
 from serve import glm_link as GL
 
 
+EXT = ".exe" if os.name == "nt" else ""
+
+
 def builds(root: Path) -> Path:
     for d, names in (("build-hip", ("maya", "maya-glm-helper")), ("build-cuda", ("maya",))):
         (root / d).mkdir(parents=True, exist_ok=True)
         for n in names:
-            (root / d / n).write_text("")
-    return root / "build-hip" / "maya"
+            (root / d / (n + EXT)).write_text("")
+    return root / "build-hip" / ("maya" + EXT)
 
 
 def config(exe: Path, **kw) -> dict:
@@ -41,22 +45,20 @@ class GlmLinkTest(unittest.TestCase):
         self.assertEqual(line, "")
         self.assertEqual(out["exe"], str(self.exe))
 
-    @unittest.skipIf(not Path("/proc").exists(), "Linux only")
     def test_on_is_link(self):
         with mock.patch.object(GL, "nvidia_cards", return_value=[1]):
             out, line = GL.at_start(config(self.exe, mixed_gpus=True))
         self.assertIn("both GPUs ON", line)
         self.assertEqual(out["backend"], "cuda")
-        self.assertEqual(Path(out["exe"]), Path(self.tmp.name).resolve() / "build-cuda" / "maya")
+        self.assertEqual(Path(out["exe"]), Path(self.tmp.name).resolve() / "build-cuda" / ("maya" + EXT))
         self.assertEqual(out["gpu"], [1])
         e = out["env"]
         self.assertEqual(e["MAYA_GLM_EXPERT_HELPER"], "link")
         self.assertEqual(e["HIP_VISIBLE_DEVICES"], "0")
-        self.assertTrue(e["MAYA_GLM_HELPER_EXE"].endswith("maya-glm-helper"))
+        self.assertTrue(e["MAYA_GLM_HELPER_EXE"].endswith("maya-glm-helper" + EXT))
         self.assertNotIn("MAYA_HIPBLASLT_TUNING", e)
         self.assertEqual(e["MAYA_GLM_RESERVE_MB"], "1024")
 
-    @unittest.skipIf(not Path("/proc").exists(), "Linux only")
     def test_exl3_pack_opts_in(self):
         pack = Path(self.tmp.name) / "pack"
         pack.mkdir()
@@ -70,17 +72,41 @@ class GlmLinkTest(unittest.TestCase):
         self.assertIn("both GPUs ON", line)
         self.assertEqual(out["env"]["MAYA_GLM_HELPER_EXL3"], "1")
 
-    @unittest.skipIf(not Path("/proc").exists(), "Linux only")
     def test_falls_back(self):
         with mock.patch.object(GL, "nvidia_cards", return_value=[]):
             out, line = GL.at_start(config(self.exe, mixed_gpus=True))
         self.assertIn("AMD GPU alone", line)
         self.assertEqual(out["backend"], "hip")
-        (Path(self.tmp.name) / "build-hip" / "maya-glm-helper").unlink()
+        (Path(self.tmp.name) / "build-hip" / ("maya-glm-helper" + EXT)).unlink()
         with mock.patch.object(GL, "nvidia_cards", return_value=[0]):
             self.assertIn("helper", GL.why_not(config(self.exe)))
         self.assertIsNotNone(GL.why_not(config(self.exe, backend="cuda"), [0]))
         self.assertIsNotNone(GL.why_not({"exe": str(self.exe), "backend": "hip", "args": ["--pack", "x"]}, [0]))
+
+    def test_link_config_merges_lib_dirs(self):
+        root = Path(self.tmp.name).resolve()
+        (root / "build-cuda" / "MAYA-BUILD.json").write_text(
+            json.dumps({"lib_dirs": ["/cuda/lib1", "/cuda/lib2"]}), encoding="utf-8")
+        (root / "build-hip" / "MAYA-BUILD.json").write_text(
+            json.dumps({"lib_dirs": ["/hip/lib1", "/cuda/lib1"]}), encoding="utf-8")
+        c = config(self.exe, lib_dirs=["/cfg/lib", "/hip/lib1"])
+        out = GL.link_config(c, [0])
+        self.assertEqual(out["lib_dirs"], [
+            "/cuda/lib1", "/cuda/lib2", "/hip/lib1", "/cfg/lib",
+            str(root / "build-hip"), str(root / "build-cuda"),
+        ])
+        # malformed build stamps are ignored
+        (root / "build-cuda" / "MAYA-BUILD.json").write_text("not json", encoding="utf-8")
+        out2 = GL.link_config(config(self.exe), [0])
+        self.assertIn("/hip/lib1", out2["lib_dirs"])
+        self.assertEqual(out2["lib_dirs"][-2:], [str(root / "build-hip"), str(root / "build-cuda")])
+
+    def test_helper_exe_uses_exe_suffix(self):
+        c = config(self.exe)
+        self.assertEqual(GL.helper_exe(c).name, "maya-glm-helper.exe" if os.name == "nt" else "maya-glm-helper")
+        # an explicit .exe exe path also gets the .exe helper even on Linux
+        c2 = {"exe": str(Path(self.exe).with_name("maya.exe"))}
+        self.assertEqual(GL.helper_exe(c2).name, "maya-glm-helper.exe")
 
     def test_draft_length_kept(self):
         log = ("glm mtp: 97 rounds, 2.64 tokens a round | rounds by draft length 1:5 2:88 3:4\n"

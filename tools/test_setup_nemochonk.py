@@ -9,6 +9,7 @@ and nc_main.cpp attribution notice. No GPU, no network.
 from __future__ import annotations
 
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -1119,6 +1120,149 @@ class NemoChonkPlatformSetup(unittest.TestCase):
                      mock.patch.object(maya.S, "amd_gpus", side_effect=RuntimeError("probe failed")), \
                      mock.patch.object(maya.S, "gpus", side_effect=RuntimeError("probe failed")):
                     self.assertTrue(maya.refresh_mixed_builds(fresh_cfg))
+
+
+class WindowsMixedBuildsTests(unittest.TestCase):
+    """mixed_builds / refresh_mixed_builds on Windows (WIN=True): .exe targets, hipInfo discovery, rocm_bin."""
+
+    def test_mixed_builds_windows_cuda_lead_builds_hip_partner(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "build").mkdir()
+            rocm = root / "pf" / "AMD" / "ROCm" / "7.2"
+            (rocm / "bin").mkdir(parents=True)
+            (rocm / "bin" / "clang++.exe").write_bytes(b"")
+            llama = root / "llama"
+            captured = {}
+
+            def fake_hip(pc, llama_, src, target="maya", also=()):
+                captured["pc"] = dict(pc)
+                captured["target"] = target
+                captured["globals"] = (maya.BUILD.name, maya.EXE.name, maya.NEMOCHONK_EXE.name,
+                                       maya.STAMP.parent.name, maya.STAMP.name)
+                return {"backend": "hip"}
+
+            env = {k: v for k, v in os.environ.items() if k not in ("ROCM_PATH", "HIP_PATH")}
+            env["ProgramFiles"] = str(root / "pf")
+            with mock.patch.object(maya, "WIN", True), \
+                 mock.patch.object(maya, "ROOT", root), \
+                 mock.patch.object(maya, "BUILD", root / "build"), \
+                 mock.patch.object(maya, "EXE", root / "build" / "maya.exe"), \
+                 mock.patch.object(maya, "NEMOCHONK_EXE", root / "build" / "maya-nemochonk.exe"), \
+                 mock.patch.object(maya, "STAMP", root / "build" / "MAYA-BUILD.json"), \
+                 mock.patch.object(maya, "installed_hip_info", return_value="C:/ROCm/bin/hipInfo.exe") as m_info, \
+                 mock.patch.object(maya.S, "amd_gpus", return_value=[
+                     {"index": 0, "arch": "gfx1036", "name": "AMD Radeon(TM) Graphics", "vram_gb": 1.0},
+                     {"index": 1, "arch": "gfx1201", "name": "AMD Radeon RX 9070 XT", "vram_gb": 16.0}]) as m_amd, \
+                 mock.patch.object(maya.S, "source_hash", return_value="src-win"), \
+                 mock.patch.object(maya.S, "find_vcvars", return_value=Path("C:/VS/vcvars64.bat")), \
+                 mock.patch.object(maya, "compile_engine_hip", side_effect=fake_hip) as m_compile, \
+                 mock.patch.object(maya, "warn", lambda *a: None), \
+                 mock.patch.object(maya, "say", lambda *a: None), \
+                 mock.patch.dict(os.environ, env, clear=True):
+                ok = maya.mixed_builds(None, {"backend": "cuda", "gpus": [{"index": 0}]}, llama, "maya-nemochonk")
+                self.assertEqual(maya.BUILD, root / "build")     # globals restored
+            self.assertTrue(ok)
+            m_info.assert_called_once_with()
+            m_amd.assert_called_once_with("C:/ROCm/bin/hipInfo.exe")
+            m_compile.assert_called_once()
+            self.assertEqual(captured["target"], "maya-nemochonk")
+            pc = captured["pc"]
+            self.assertEqual(pc["archs"], ["gfx1201"])       # unsupported gfx1036 iGPU skipped
+            self.assertEqual(pc["gpus"], [{"index": 1}])
+            self.assertEqual(pc["rocm"], str(rocm))
+            self.assertEqual(pc["rocm_bin"], str(rocm / "bin"))
+            self.assertEqual(captured["globals"],
+                             ("build-hip", "maya.exe", "maya-nemochonk.exe", "build-hip", "MAYA-BUILD.json"))
+
+    def test_mixed_builds_windows_hip_lead_builds_cuda_partner(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "build-hip").mkdir()
+            llama = root / "llama"
+            captured = {}
+
+            def fake_cuda(archs, gpu_ids, nvcc, hc, llama_, src, target="maya", also=()):
+                captured.update(archs=archs, gpu_ids=gpu_ids, nvcc=nvcc, target=target,
+                                globals=(maya.BUILD.name, maya.EXE.name, maya.NEMOCHONK_EXE.name,
+                                         maya.STAMP.parent.name, maya.STAMP.name))
+                return {"backend": "cuda"}
+
+            with mock.patch.object(maya, "WIN", True), \
+                 mock.patch.object(maya, "ROOT", root), \
+                 mock.patch.object(maya, "BUILD", root / "build-hip"), \
+                 mock.patch.object(maya, "EXE", root / "build-hip" / "maya.exe"), \
+                 mock.patch.object(maya, "STAMP", root / "build-hip" / "MAYA-BUILD.json"), \
+                 mock.patch.object(maya.S, "gpus", return_value=[
+                     {"index": 0, "arch": 86, "name": "NVIDIA GeForce RTX 4060 Ti", "vram_gb": 16.0}]), \
+                 mock.patch.object(maya.S, "source_hash", return_value="src-win"), \
+                 mock.patch.object(maya, "toolchain_for", return_value=("C:/CUDA/bin/nvcc.exe", None)), \
+                 mock.patch.object(maya, "compile_engine", side_effect=fake_cuda) as m_compile, \
+                 mock.patch.object(maya, "warn", lambda *a: None), \
+                 mock.patch.object(maya, "say", lambda *a: None):
+                ok = maya.mixed_builds(None, {"backend": "hip", "gpus": [{"index": 1}]}, llama, "maya-nemochonk")
+                self.assertEqual(maya.BUILD, root / "build-hip")   # globals restored
+            self.assertTrue(ok)
+            m_compile.assert_called_once()
+            self.assertEqual(captured["target"], "maya-nemochonk")
+            self.assertEqual(captured["archs"], [86])
+            self.assertEqual(captured["gpu_ids"], [0])
+            self.assertEqual(captured["nvcc"], "C:/CUDA/bin/nvcc.exe")
+            self.assertEqual(captured["globals"],
+                             ("build-cuda", "maya.exe", "maya-nemochonk.exe", "build-cuda", "MAYA-BUILD.json"))
+
+    def test_refresh_mixed_builds_windows_exe_check_and_rocm_bin(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "build").mkdir()
+            (root / "build-hip").mkdir()
+            (root / "build-cuda").mkdir()
+            hip_exe = root / "build-hip" / "maya-nemochonk.exe"
+            hip_exe.write_bytes(b"")
+            stamp_cuda = root / "build" / "MAYA-BUILD.json"
+            stamp_cuda.write_text(json.dumps({"llama": str(root / "llama")}), encoding="utf-8")
+            cfg_cuda = {"exe": str(root / "build" / "maya-nemochonk.exe"), "backend": "cuda", "gpu": [0],
+                        "args": ["--model", "/m.gguf"], "installer": {"family": "nemochonk"}}
+
+            with mock.patch.object(maya, "WIN", True), \
+                 mock.patch.object(maya, "ROOT", root), \
+                 mock.patch.object(maya, "STAMP", stamp_cuda), \
+                 mock.patch.object(maya, "mixed_builds", return_value=True) as m_mb:
+                self.assertTrue(maya.refresh_mixed_builds(cfg_cuda))
+                m_mb.assert_called_once()
+                args = m_mb.call_args.args
+                self.assertEqual(args[1]["backend"], "cuda")
+                self.assertEqual(args[3], "maya-nemochonk")
+                self.assertTrue(m_mb.call_args.kwargs.get("quiet"))
+
+                # without the .exe partner binary refresh skips (the extensionless file does not count on Windows)
+                hip_exe.unlink()
+                (root / "build-hip" / "maya-nemochonk").write_bytes(b"")
+                m_mb.reset_mock()
+                self.assertTrue(maya.refresh_mixed_builds(cfg_cuda))
+                m_mb.assert_not_called()
+
+            hip_exe.write_bytes(b"")
+            rocm = root / "ROCm" / "7.2"
+            stamp_hip = root / "build-hip" / "MAYA-BUILD.json"
+            stamp_hip.write_text(json.dumps({"rocm": str(rocm), "archs": ["gfx1201"],
+                                             "llama": str(root / "llama")}), encoding="utf-8")
+            (root / "build-cuda" / "maya-nemochonk.exe").write_bytes(b"")
+            cfg_hip = {"exe": str(root / "build-hip" / "maya-nemochonk.exe"), "backend": "hip", "gpu": [1],
+                       "args": ["--model", "/m.gguf"], "installer": {"family": "nemochonk"}}
+            with mock.patch.object(maya, "WIN", True), \
+                 mock.patch.object(maya, "ROOT", root), \
+                 mock.patch.object(maya, "STAMP", stamp_hip), \
+                 mock.patch.object(maya, "mixed_builds", return_value=True) as m_mb:
+                self.assertTrue(maya.refresh_mixed_builds(cfg_hip))
+                m_mb.assert_called_once()
+                pc = m_mb.call_args.args[1]
+                self.assertEqual(pc["backend"], "hip")
+                self.assertEqual(pc["rocm"], str(rocm))
+                self.assertEqual(pc["rocm_bin"], str(rocm / "bin"))
+                self.assertEqual(pc["archs"], ["gfx1201"])
+                self.assertEqual(pc["gpus"], [{"index": 1}])
+                self.assertEqual(m_mb.call_args.args[3], "maya-nemochonk")
 
 
 if __name__ == "__main__":

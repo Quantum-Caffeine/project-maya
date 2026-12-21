@@ -1,4 +1,4 @@
-"""GLM-5.3 and GLM-5.3-Flash on an AMD APU with an NVIDIA card beside it (Linux): both GPUs as one model.
+"""GLM-5.3 and GLM-5.3-Flash on an AMD APU with an NVIDIA card beside it (Linux or Windows): both GPUs as one model.
 
 The NVIDIA card leads (the CUDA build of maya: attention, the dense weights, the router, the KV cache, the MTP block,
 the head and the most-routed experts in its VRAM); the AMD GPU is the expert helper (the HIP build's maya-glm-helper,
@@ -15,6 +15,7 @@ fixed MTP length there (glmfast::repeatable); the speed check runs the adaptive 
 it used most (installer.mixed_gpus_calibration.mtp_draft), which every link start then drafts."""
 from __future__ import annotations
 
+import json
 import os
 import re
 import subprocess
@@ -56,12 +57,14 @@ def cuda_exe(cfg: dict) -> Path:
 
 def helper_exe(cfg: dict) -> Path:
     """The HIP build's helper program, beside the config's HIP maya."""
-    return Path(cfg["exe"]).resolve().with_name("maya-glm-helper")
+    name = "maya-glm-helper.exe" if (os.name == "nt" or str(cfg.get("exe", "")).lower().endswith(".exe")) \
+        else "maya-glm-helper"
+    return Path(cfg["exe"]).resolve().with_name(name)
 
 
 def why_not(cfg: dict, cards: list[int] | None = None) -> str | None:
     """Why this config cannot run on both GPUs here (None: it can).  `cards`: nvidia_cards() (asked when None)."""
-    if os.name == "nt" or not os.path.exists("/proc"):
+    if os.name != "nt" and not os.path.exists("/proc"):
         return "Linux only"
     if cfg.get("backend") != "hip" or not is_glm(cfg):
         return "a GLM config on the AMD GPU only"
@@ -92,6 +95,25 @@ def draft_pick(log_text: str) -> int | None:
     return max(counts, key=lambda k: (counts[k], -k)) if counts else None
 
 
+def _as_list(v) -> list:
+    if v is None:
+        return []
+    if isinstance(v, (list, tuple)):
+        return list(v)
+    return [v]
+
+
+def _build_lib_dirs(exe: Path) -> list[str]:
+    """The lib_dirs a build's MAYA-BUILD.json records ([] when absent or invalid)."""
+    try:
+        meta = json.loads((exe.parent / "MAYA-BUILD.json").read_text(encoding="utf-8"))
+        if isinstance(meta, dict):
+            return [str(d) for d in _as_list(meta.get("lib_dirs")) if d]
+    except (OSError, ValueError, TypeError):
+        pass
+    return []
+
+
 def link_config(cfg: dict, cards: list[int] | None = None) -> dict:
     """The config as the NVIDIA lead runs it: its CUDA build on the first NVIDIA card, the AMD GPU as the helper."""
     out = dict(cfg)
@@ -103,6 +125,13 @@ def link_config(cfg: dict, cards: list[int] | None = None) -> dict:
     env = {k: v for k, v in (cfg.get("env") or {}).items() if k not in AMD_ONLY_ENV}
     env.update({"MAYA_GLM_EXPERT_HELPER": "link", "MAYA_GLM_SPLIT": "0", "MAYA_GLM_HELPER_EXE": str(helper_exe(cfg)),
                 "HIP_VISIBLE_DEVICES": ",".join(amd)})
+    lib_dirs: list[str] = []
+    for d in [*_build_lib_dirs(cuda_exe(cfg)), *_build_lib_dirs(helper_exe(cfg)),
+              *(_as_list(cfg.get("lib_dirs"))), str(helper_exe(cfg).parent), str(cuda_exe(cfg).parent)]:
+        d = str(d)
+        if d and d not in lib_dirs:
+            lib_dirs.append(d)
+    out["lib_dirs"] = lib_dirs
     # an EXL3 quant: the helper computes its experts too (decode windows and prompt chunks) - the engine's opt-in
     if is_exl3(cfg):
         env.setdefault("MAYA_GLM_HELPER_EXL3", "1")

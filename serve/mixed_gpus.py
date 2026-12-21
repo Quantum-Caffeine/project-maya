@@ -1,5 +1,5 @@
 """Two GPUs of different makers in one PC as one DeepSeek-V4.1 model (on by itself where it is found: a DeepSeek
-config on an AMD GPU (HIP), Linux, an NVIDIA card that nvidia-smi lists and a CUDA build of maya-ds4 beside the HIP one;
+config on an AMD GPU (HIP), Linux or Windows, an NVIDIA card that nvidia-smi lists and a CUDA build of maya-ds4 beside the HIP one;
 "mixed_gpus": false in the config / maya.py --mixed-gpus off turns it off, a layer count sets the card's share).  An AMD APU's GPU (the config's HIP engine) runs the trunk's later layers,
 the head, the sampling and the drafter; an NVIDIA card beside it (a CUDA build of maya-ds4) the first layers - as many
 as its free VRAM holds with every expert resident, measured at each start (maya-ds4 --mixed-plan).  A prompt's rows go
@@ -13,12 +13,14 @@ the part never held: no RAM spent on them while both run); the next Maya start t
 Answer-changing (on by default as the owner's exception): the NVIDIA card computes its layers in FP16, so answers can
 be worded differently from the HIP GPU alone (prompt answers match in tests).  A request with pictures,
 log-probabilities or refusal ablation runs on the HIP GPU alone (the engines are swapped for it, a load of a minute or
-so), the next request on both again; a config with --parallel above 1 runs on the HIP GPU alone.  Linux only for now
-(Windows has no shared-memory path for it yet): Windows and PCs without a second maker's card run as before."""
+so), the next request on both again; a config with --parallel above 1 runs on the HIP GPU alone.  Linux and Windows;
+PCs without a second maker's card run as before."""
 from __future__ import annotations
 
+import json
 import os
 import re
+import shutil
 import socket
 import subprocess
 import tempfile
@@ -96,8 +98,59 @@ def nvidia_listed() -> bool:
         return False
 
 
+# Supported AMD HIP architectures (matches maya.py's HIP_ARCHS + HIP_ARCHS_UNVALIDATED + HIP_ARCHS_WAVE64)
+HIP_ARCHS = ("gfx1100", "gfx1201", "gfx1151")
+HIP_ARCHS_UNVALIDATED = ("gfx1030", "gfx1031", "gfx1200")
+HIP_ARCHS_WAVE64 = ("gfx908", "gfx90a", "gfx906", "gfx942", "gfx950")
+SUPPORTED_HIP_ARCHS = HIP_ARCHS + HIP_ARCHS_UNVALIDATED + HIP_ARCHS_WAVE64
+
+
+def _find_hip_info() -> str | None:
+    """ROCm's hipInfo on Windows: ROCM_PATH, HIP_PATH, the newest in C:\\Program Files\\AMD\\ROCm, then PATH."""
+    if not windows():
+        return shutil.which("hipInfo")
+    roots = []
+    for k in ("ROCM_PATH", "HIP_PATH"):
+        if os.environ.get(k):
+            roots.append(Path(os.environ[k]))
+    base = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "AMD" / "ROCm"
+    try:
+        roots += sorted(base.glob("[0-9]*"), key=lambda p: [int(x) for x in re.findall(r"\d+", p.name)],
+                        reverse=True)
+    except OSError:
+        pass
+    for r in roots:
+        for name in ("hipInfo.exe", "hipInfo"):
+            p = r / "bin" / name
+            try:
+                if p.is_file():
+                    return str(p)
+            except OSError:
+                continue
+    return shutil.which("hipInfo") or shutil.which("hipInfo.exe")
+
+
+def amd_gpu_indices() -> list[int]:
+    """Supported AMD GPU indices on Windows (skipping unsupported integrated GPUs like gfx1036)."""
+    if not windows():
+        return []
+    try:
+        import setup as S
+        info = _find_hip_info()
+        found = S.amd_gpus(info) or []
+        if not found:
+            found = S.windows_amd_adapters() or []
+    except Exception:  # noqa: BLE001 - no hipInfo / registry / setup: none
+        return []
+    supported = [g for g in found if str(g.get("arch") or "").lower() in SUPPORTED_HIP_ARCHS]
+    return [int(g["index"]) for g in supported]
+
+
 def amd_listed() -> bool:
-    """An AMD ROCm/HIP GPU is present (Linux: KFD topology node with simd_count > 0, or amd-smi/rocm-smi)."""
+    """An AMD ROCm/HIP GPU is present (Windows: a supported HIP GPU; Linux: KFD topology node with simd_count > 0,
+    or amd-smi/rocm-smi)."""
+    if windows():
+        return bool(amd_gpu_indices())
     kfd_nodes = Path("/sys/class/kfd/kfd/topology/nodes")
     if kfd_nodes.is_dir():
         try:
@@ -124,15 +177,33 @@ def windows() -> bool:
     return os.name == "nt"
 
 
+def _partner_exe(cfg: dict, build_dir: str) -> str:
+    """The partner build's binary in build_dir; for a HIP lead also accept build/ when its MAYA-BUILD.json reports a
+    CUDA build (a CUDA-primary install compiles into build/)."""
+    root = Path(cfg["exe"]).resolve().parents[1]
+    name = Path(cfg["exe"]).name
+    primary = root / build_dir / name
+    if cfg.get("backend") == "hip" and build_dir == "build-cuda":
+        try:
+            if not primary.is_file():
+                meta = json.loads((root / "build" / "MAYA-BUILD.json").read_text(encoding="utf-8"))
+                alt = root / "build" / name
+                if isinstance(meta, dict) and meta.get("backend") == "cuda" and alt.is_file():
+                    return str(alt)
+        except (OSError, ValueError, TypeError):
+            pass
+    return str(primary)
+
+
 def cuda_exe(cfg: dict) -> str:
-    return cfg.get("mixed_exe") or str(Path(cfg["exe"]).resolve().parents[1] / "build-cuda" / Path(cfg["exe"]).name)
+    return cfg.get("mixed_exe") or _partner_exe(cfg, "build-cuda")
 
 
 def helper_exe(cfg: dict) -> str:
     if cfg.get("mixed_exe"):
         return cfg["mixed_exe"]
     build_dir = "build-hip" if cfg.get("backend") == "cuda" else "build-cuda"
-    return str(Path(cfg["exe"]).resolve().parents[1] / build_dir / Path(cfg["exe"]).name)
+    return _partner_exe(cfg, build_dir)
 
 
 def _pair_ok(cfg: dict, eng: str | None) -> tuple[bool, str | None]:
@@ -160,11 +231,11 @@ def _skip_managed_partner(cfg: dict) -> bool:
 
 
 def auto_found(cfg: dict) -> bool:
-    """Two GPUs found for a config that does not set "mixed_gpus": Linux, a supported CUDA+AMD pair
+    """Two GPUs found for a config that does not set "mixed_gpus": a supported CUDA+AMD pair
     (DeepSeek on HIP + NVIDIA CUDA card; or NemoChonk on HIP + NVIDIA CUDA card OR CUDA + AMD HIP GPU)
     and the partner backend build of its engine present."""
     eng = engine_of(cfg)
-    if windows() or eng is None or not READY[eng] or _skip_managed_partner(cfg):
+    if eng is None or not READY[eng] or _skip_managed_partner(cfg):
         return False
     ok, _ = _pair_ok(cfg, eng)
     if not ok:
@@ -175,8 +246,6 @@ def auto_found(cfg: dict) -> bool:
 
 def why_not(cfg: dict) -> str | None:
     """Why this config cannot run on both GPUs here (None: it can) - the setup's speed check asks first."""
-    if windows():
-        return "Linux only"
     eng = engine_of(cfg)
     ok, why = _pair_ok(cfg, eng)
     if not ok or eng is None:
@@ -215,7 +284,7 @@ def config_of(cfg: dict) -> dict | None:
     eng = engine_of(cfg)
     if v is None:
         if not auto_found(cfg):
-            return None   # (Windows, no second vendor GPU or no partner build: as before, not a line said)
+            return None   # (no second vendor GPU or no partner build: as before, not a line said)
         pair_label = "an AMD GPU beside the NVIDIA card" if cfg.get("backend") == "cuda" else "an NVIDIA card beside the AMD GPU"
         model_label = ENGINES.get(eng or "", "DeepSeek")
         if not AUTO:
@@ -241,8 +310,13 @@ def config_of(cfg: dict) -> dict | None:
         if experts not in ("auto", "hot", "cold"):
             print(f"[maya] two GPUs: mixed_helper_experts {experts!r} is not \"auto\", \"hot\" or \"cold\" - auto", flush=True)
             experts = "auto"
+        mixed_gpu = cfg.get("mixed_gpu")
+        if mixed_gpu is None:
+            mixed_gpu = (amd_gpu_indices() or [0])[0] if helper_be == "hip" else 0
+        else:
+            mixed_gpu = int(mixed_gpu)
         return {"engine": eng, "lead_backend": be, "helper_backend": helper_be,
-                "layers": "auto", "exe": helper_exe(cfg), "gpu": int(cfg.get("mixed_gpu", 0)),
+                "layers": "auto", "exe": helper_exe(cfg), "gpu": mixed_gpu,
                 "mode": "helper", "experts": experts, "cpus": cpu_list(cfg.get("mixed_helper_cpus"))}
     layers = "auto" if v is True or str(v).lower() in ("on", "true", "auto") else int(v)
     mode = str(cfg.get("mixed_mode", MODE)).lower()
@@ -309,6 +383,109 @@ def end_with_parent():
         pass
 
 
+def _prepend_partner_lib_dirs(env: dict, exe_path: str) -> dict:
+    """Prepend the partner binary's runtime DLL/library folders (MAYA-BUILD.json's lib_dirs + its own folder) to PATH
+    on Windows or LD_LIBRARY_PATH on Linux, deduplicated and preserving order."""
+    out = dict(env)
+    exe_dir = Path(exe_path).parent
+    dirs: list[str] = []
+    try:
+        meta = json.loads((exe_dir / "MAYA-BUILD.json").read_text(encoding="utf-8"))
+        if isinstance(meta, dict):
+            dirs.extend(str(d) for d in (meta.get("lib_dirs") or []) if d)
+    except (OSError, ValueError, TypeError):
+        pass
+    dirs.append(str(exe_dir))
+    key_name = "PATH" if windows() else "LD_LIBRARY_PATH"
+    existing = [p for p in str(out.get(key_name) or "").split(os.pathsep) if p]
+    seen: set[str] = set()
+    parts: list[str] = []
+    for d in dirs:
+        try:
+            if not Path(d).is_dir():
+                continue
+        except OSError:
+            continue
+        norm = os.path.normcase(os.path.abspath(d)) if windows() else os.path.abspath(d)
+        if norm in seen:
+            continue
+        seen.add(norm)
+        parts.append(d)
+    for d in existing:
+        norm = os.path.normcase(os.path.abspath(d)) if windows() else os.path.abspath(d)
+        if norm in seen:
+            continue
+        seen.add(norm)
+        parts.append(d)
+    if parts:
+        out[key_name] = os.pathsep.join(parts)
+    return out
+
+
+_JOBS: list = []
+
+
+def _attach_kill_job(proc) -> bool:
+    """Windows: kill `proc` (and its children) if this process ends unexpectedly (JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)."""
+    if not windows():
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class Basic(ctypes.Structure):                      # JOBOBJECT_BASIC_LIMIT_INFORMATION
+            _fields_ = [("PerProcessUserTimeLimit", ctypes.c_int64), ("PerJobUserTimeLimit", ctypes.c_int64),
+                        ("LimitFlags", wintypes.DWORD), ("MinimumWorkingSetSize", ctypes.c_size_t),
+                        ("MaximumWorkingSetSize", ctypes.c_size_t), ("ActiveProcessLimit", wintypes.DWORD),
+                        ("Affinity", ctypes.c_size_t), ("PriorityClass", wintypes.DWORD),
+                        ("SchedulingClass", wintypes.DWORD)]
+
+        class Extended(ctypes.Structure):                   # JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+            _fields_ = [("Basic", Basic), ("Io", ctypes.c_uint64 * 6), ("ProcessMemoryLimit", ctypes.c_size_t),
+                        ("JobMemoryLimit", ctypes.c_size_t), ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                        ("PeakJobMemoryUsed", ctypes.c_size_t)]
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateJobObjectW.restype = wintypes.HANDLE
+        k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+        k32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+        k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        job = k32.CreateJobObjectW(None, None)
+        if not job:
+            return False
+        info = Extended()
+        info.Basic.LimitFlags = 0x2000                      # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if not k32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info)) or \
+                not k32.AssignProcessToJobObject(job, int(proc._handle)):   # (9: JobObjectExtendedLimitInformation)
+            k32.CloseHandle(job)
+            return False
+        _JOBS.append(job)
+        return True
+    except (AttributeError, OSError, TypeError, ValueError):
+        return False
+
+
+def _set_win_affinity(proc, cpus) -> bool:
+    """Windows: best-effort CPU affinity for a spawned partner process."""
+    if not windows() or not cpus:
+        return False
+    try:
+        import ctypes
+        mask = 0
+        for c in cpus:
+            i = int(c)
+            if 0 <= i < 64:
+                mask |= 1 << i
+        if not mask:
+            return False
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.SetProcessAffinityMask.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+        k32.SetProcessAffinityMask.restype = ctypes.c_int
+        return bool(k32.SetProcessAffinityMask(int(proc._handle), mask))
+    except (AttributeError, OSError, TypeError, ValueError):
+        return False
+
+
 def plan(exe: str, pack: str, env: dict, cwd: str | None) -> tuple[int, str]:
     """maya-ds4 --mixed-plan on the NVIDIA card: (layers that fit, the numbers it went by)."""
     try:
@@ -359,8 +536,6 @@ def engine_class(base, wait_gpu_release):
         def _start_mixed(self, spawn):
             exe, args, cwd, log, env = spawn
             m = self.mixed_cfg
-            if os.name == "nt":
-                raise Unavailable("not on Windows yet (no shared-memory path between the two engines there)", False)
             if "--parallel" in args[:-1] and int(args[args.index("--parallel") + 1]) > 1:
                 raise Unavailable("it runs one conversation at a time, and this config has --parallel "
                                   f"{args[args.index('--parallel') + 1]}", False)
@@ -378,6 +553,7 @@ def engine_class(base, wait_gpu_release):
             fenv.pop("HIP_VISIBLE_DEVICES", None)
             fenv["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
             fenv["CUDA_VISIBLE_DEVICES"] = str(m["gpu"])
+            fenv = _prepend_partner_lib_dirs(fenv, m["exe"])
             if m.get("mode") == "helper":
                 return self._start_helper(spawn, pack, fenv)
             k, why = plan(m["exe"], pack, fenv, cwd)
@@ -401,12 +577,18 @@ def engine_class(base, wait_gpu_release):
                 raise Unavailable("the NVIDIA card has no room for one layer with its experts")
             port = free_port()
             part_env = dict(os.environ if env is None else env, MAYA_POOL_BIND=SPLIT_HOST, MAYA_POOL_PEER=SPLIT_HOST)
+            part_env = _prepend_partner_lib_dirs(part_env, exe)
             part_log = (str(Path(log).with_suffix("")) + ".part.log") if log else os.devnull
             self.part_log = part_log
+            raw_cpus = list(m.get("cpus") or [])
             with open(part_log, "a", encoding="utf-8") as plog:
                 self.part = subprocess.Popen([exe, *common, "--part-from", str(k), "--part-serve", str(port)], cwd=cwd,
                                              stdin=subprocess.DEVNULL, stdout=plog, stderr=subprocess.STDOUT, env=part_env,
-                                             preexec_fn=end_with_parent if os.name != "nt" else None)
+                                             preexec_fn=end_with_parent if not windows() else None)
+            if windows():
+                _attach_kill_job(self.part)
+                if raw_cpus:
+                    _set_win_affinity(self.part, raw_cpus)
             front = strip_flags(common, {"--reserve-mib": 1})
             front = set_flag(front, "--remote-part", f"{SPLIT_HOST}:{port}")
             front = set_flag(front, "--mmap-experts", "on")   # (its own experts all in VRAM: none copied into RAM)
@@ -444,6 +626,7 @@ def engine_class(base, wait_gpu_release):
             henv = run_env_clean(fenv)
             henv.update(HELPER_ENV)
             henv["DS4_RHELPER_SERVE"] = name
+            henv = _prepend_partner_lib_dirs(henv, m["exe"])
             lead_env = dict(LEAD_ENV)
             if m.get("experts") == "cold":
                 # the AMD GPU's engine writes how many experts of each layer are its own, the card's engine waits for
@@ -456,7 +639,8 @@ def engine_class(base, wait_gpu_release):
                 henv["DS4_RHELPER_SKIP_FILE"] = skip
                 lead_env = {"DS4_RHELPER_HOT": "0", "DS4_RHELPER_COLD": "1", "DS4_RHELPER_PROMPT": "0",
                             "DS4_RHELPER_LATE": "0", "DS4_RHELPER_SKIP_OUT": skip}
-            cpus = [c for c in m.get("cpus") or [] if hasattr(os, "sched_setaffinity")]
+            raw_cpus = list(m.get("cpus") or [])
+            cpus = [c for c in raw_cpus if hasattr(os, "sched_setaffinity")]
 
             def helper_pre():
                 end_with_parent()
@@ -470,11 +654,16 @@ def engine_class(base, wait_gpu_release):
             with open(part_log, "a", encoding="utf-8") as plog:
                 self.part = subprocess.Popen([m["exe"], "--pack", pack, "--serve", *HELPER_ARGS], cwd=cwd,
                                              stdin=subprocess.DEVNULL, stdout=plog, stderr=subprocess.STDOUT, env=henv,
-                                             preexec_fn=helper_pre)
+                                             preexec_fn=None if windows() else helper_pre)
+            if windows():
+                _attach_kill_job(self.part)
+                if raw_cpus:
+                    _set_win_affinity(self.part, raw_cpus)
             lenv = run_env_clean(env or os.environ)
             for k_, v_ in lead_env.items():
                 lenv.setdefault(k_, v_)   # (the config's env wins: a switch can be turned off for a test)
             lenv["DS4_RHELPER"] = name
+            lenv = _prepend_partner_lib_dirs(lenv, exe)
             what = "the experts its VRAM does not hold" if m.get("experts") == "cold" else "its most-routed experts"
             print(f"[maya] two GPUs: the model on the AMD GPU, the NVIDIA card computes {what} for it"
                   f"{' on CPUs ' + ','.join(map(str, cpus)) if cpus else ''} (its log: {part_log})", flush=True)
@@ -494,7 +683,7 @@ def engine_class(base, wait_gpu_release):
                   "model on the AMD GPU alone", flush=True)
 
         def _start_nemochonk_helper(self, spawn):
-            """Cross-vendor CUDA + AMD (HIP) remote helper for maya-nemochonk over POSIX /dev/shm."""
+            """Cross-vendor CUDA + AMD (HIP) remote helper for maya-nemochonk over shared memory."""
             exe, args, cwd, log, env = spawn
             m = self.mixed_cfg
             helper_be = m.get("helper_backend") or ("hip" if m.get("lead_backend") == "cuda" else "cuda")
@@ -518,15 +707,22 @@ def engine_class(base, wait_gpu_release):
                 henv.pop("ROCR_VISIBLE_DEVICES", None)
                 henv["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
                 henv["CUDA_VISIBLE_DEVICES"] = str(m["gpu"])
+            elif windows():
+                # On Windows ROCR_VISIBLE_DEVICES is ignored by ROCm; HIP_VISIBLE_DEVICES isolates the chosen GPU
+                henv.pop("CUDA_VISIBLE_DEVICES", None)
+                henv.pop("ROCR_VISIBLE_DEVICES", None)
+                henv["HIP_VISIBLE_DEVICES"] = str(m["gpu"])
             else:
                 henv.pop("CUDA_VISIBLE_DEVICES", None)
                 henv.pop("HIP_VISIBLE_DEVICES", None)
                 henv["ROCR_VISIBLE_DEVICES"] = str(m["gpu"])
+            henv = _prepend_partner_lib_dirs(henv, m["exe"])
             hargs = [m["exe"], "--backend", helper_be, "--model", model_path,
                      "--rhelper-serve", name, "--gpus", "0"]
             if mtp_path:
                 hargs.extend(["--mtp", mtp_path])
-            cpus = [c for c in m.get("cpus") or [] if hasattr(os, "sched_setaffinity")]
+            raw_cpus = list(m.get("cpus") or [])
+            cpus = [c for c in raw_cpus if hasattr(os, "sched_setaffinity")]
 
             def helper_pre():
                 end_with_parent()
@@ -541,11 +737,16 @@ def engine_class(base, wait_gpu_release):
             with open(part_log, "a", encoding="utf-8") as plog:
                 self.part = subprocess.Popen(hargs, cwd=cwd, stdin=subprocess.DEVNULL,
                                              stdout=plog, stderr=subprocess.STDOUT, env=henv,
-                                             preexec_fn=helper_pre)
+                                             preexec_fn=None if windows() else helper_pre)
+            if windows():
+                _attach_kill_job(self.part)
+                if raw_cpus:
+                    _set_win_affinity(self.part, raw_cpus)
             lenv = run_env_clean(env or os.environ)
             lenv["MAYA_NC_RHELPER"] = name
             experts = m.get("experts") or "auto"
             lenv.setdefault("MAYA_NC_RHELPER_MODE", experts)
+            lenv = _prepend_partner_lib_dirs(lenv, exe)
             print(f"[maya] two GPUs (NemoChonk): lead on {lead_label}, {helper_label} serves MoE experts "
                   f"(mode={experts}{', CPUs ' + ','.join(map(str, cpus)) if cpus else ''}; log: {part_log})",
                   flush=True)
