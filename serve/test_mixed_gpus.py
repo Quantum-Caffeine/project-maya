@@ -312,6 +312,24 @@ class TestMixedGpus(unittest.TestCase):
                 self.assertNotIn("LD_LIBRARY_PATH", out)
                 self.assertEqual(base["PATH"], os.pathsep.join([str(lib2), r"C:\Windows"]))   # input not mutated
 
+                # Windows env may spell it "Path": match case-insensitively and never lose existing entries
+                mixed = {"Path": os.pathsep.join([str(lib2), r"C:\Windows"])}
+                out_mixed = MG._prepend_partner_lib_dirs(mixed, str(exe))
+                pkeys = [k for k in out_mixed if k.upper() == "PATH"]
+                self.assertEqual(pkeys, ["Path"])
+                mparts = out_mixed["Path"].split(os.pathsep)
+                self.assertEqual(mparts[:3], [str(lib1), str(lib2), str(exe_dir)])
+                self.assertIn(r"C:\Windows", mparts)
+
+                # both variants present: merged into one key, preserving entries from both
+                both = {"PATH": str(lib1), "Path": os.pathsep.join([str(lib2), r"C:\Windows"])}
+                out_both = MG._prepend_partner_lib_dirs(both, str(exe))
+                bkeys = [k for k in out_both if k.upper() == "PATH"]
+                self.assertEqual(len(bkeys), 1)
+                bparts = out_both[bkeys[0]].split(os.pathsep)
+                self.assertEqual(bparts[:3], [str(lib1), str(lib2), str(exe_dir)])
+                self.assertIn(r"C:\Windows", bparts)
+
                 MG.windows = lambda: False
                 out_lin = MG._prepend_partner_lib_dirs({"LD_LIBRARY_PATH": "/opt/lib"}, str(exe))
                 lparts = out_lin["LD_LIBRARY_PATH"].split(os.pathsep)
@@ -320,6 +338,26 @@ class TestMixedGpus(unittest.TestCase):
                 self.assertNotIn("PATH", out_lin)
             finally:
                 MG.windows = real
+
+    def test_partner_exe_falls_back_to_build_cuda_stamp_with_nvcc_only(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "build-hip").mkdir()
+            (root / "build").mkdir()
+            exe_name = "maya-nemochonk.exe"
+            (root / "build-hip" / exe_name).write_bytes(b"")
+            alt = root / "build" / exe_name
+            alt.write_bytes(b"")
+            (root / "build" / "MAYA-BUILD.json").write_text(
+                json.dumps({"nvcc": "C:/CUDA/bin/nvcc.exe", "archs": [89]}), encoding="utf-8")
+            cfg = {"exe": str(root / "build-hip" / exe_name), "backend": "hip",
+                   "args": ["--model", "/m.gguf"]}
+            self.assertEqual(MG.helper_exe(cfg), str(alt))
+            self.assertEqual(MG.cuda_exe(cfg), str(alt))
+            # no nvcc and no backend key: not a CUDA stamp, no fallback
+            (root / "build" / "MAYA-BUILD.json").write_text(json.dumps({"archs": [89]}), encoding="utf-8")
+            self.assertEqual(MG.helper_exe(cfg), str(root / "build-cuda" / exe_name))
 
     def test_windows_popen_preexec_none_deepseek_helper(self):
         launched = []

@@ -4925,14 +4925,20 @@ def mixed_builds(a, pc, llama: Path, target: str, quiet: bool = False) -> bool:
                     pass
             vcvars_ok = S.find_vcvars(cuda=False) is not None
             rocm_root = next((Path(r) for r in cands
-                              if r and hip_clang(Path(r)) is not None and vcvars_ok), None)
+                              if r and hip_clang(Path(r)) is not None), None)
         else:
+            vcvars_ok = True
             rocm_root = next((Path(r) for r in (hip_meta.get("rocm"), os.environ.get("ROCM_PATH"),
                                                 "/opt/rocm", "/usr")
                               if r and hip_clang(Path(r)) is not None), None)
         if rocm_root is None:
             warn("this PC also has an AMD GPU, but no ROCm/HIP compiler was found: NemoChonk runs on the NVIDIA "
                  f"card alone (install ROCm and run {ME} --backend hip --setup --model nemochonk for both GPUs)")
+            return False
+        if WIN and not vcvars_ok:
+            warn("this PC also has an AMD GPU and ROCm, but Visual Studio Build Tools (the C++ compiler ROCm's "
+                 f"clang needs) were not found: NemoChonk runs on the NVIDIA card alone (install Visual Studio Build "
+                 f"Tools and run {ME} --backend hip --setup --model nemochonk for both GPUs)")
             return False
         say("  This PC also has an AMD GPU (" + ", ".join(gpu_label(g) for g in amd) + "): compiling its HIP engine "
             "too, so NemoChonk can use both GPUs")

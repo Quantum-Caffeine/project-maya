@@ -108,6 +108,21 @@ class GlmLinkTest(unittest.TestCase):
         c2 = {"exe": str(Path(self.exe).with_name("maya.exe"))}
         self.assertEqual(GL.helper_exe(c2).name, "maya-glm-helper.exe")
 
+    def test_cuda_exe_falls_back_to_build_nvcc_stamp(self):
+        root = Path(self.tmp.name).resolve()
+        (root / "build-cuda" / ("maya" + EXT)).unlink()
+        (root / "build").mkdir()
+        alt = root / "build" / ("maya" + EXT)
+        alt.write_text("")
+        (root / "build" / "MAYA-BUILD.json").write_text(
+            json.dumps({"nvcc": "C:/CUDA/bin/nvcc.exe", "archs": [89]}), encoding="utf-8")
+        c = config(self.exe)
+        self.assertEqual(GL.cuda_exe(c), alt)
+        self.assertEqual(GL.link_config(c, [0])["exe"], str(alt))
+        # no nvcc and no backend key: not a CUDA build stamp, no fallback
+        (root / "build" / "MAYA-BUILD.json").write_text(json.dumps({"archs": [89]}), encoding="utf-8")
+        self.assertEqual(GL.cuda_exe(c), root / "build-cuda" / ("maya" + EXT))
+
     def test_draft_length_kept(self):
         log = ("glm mtp: 97 rounds, 2.64 tokens a round | rounds by draft length 1:5 2:88 3:4\n"
                "glm mtp: 12 rounds | rounds by draft length 0:4 1:30 2:3\n")

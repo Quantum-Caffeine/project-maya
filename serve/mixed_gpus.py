@@ -188,8 +188,10 @@ def _partner_exe(cfg: dict, build_dir: str) -> str:
             if not primary.is_file():
                 meta = json.loads((root / "build" / "MAYA-BUILD.json").read_text(encoding="utf-8"))
                 alt = root / "build" / name
-                if isinstance(meta, dict) and meta.get("backend") == "cuda" and alt.is_file():
-                    return str(alt)
+                if isinstance(meta, dict) and alt.is_file():
+                    backend = meta.get("backend")
+                    if backend == "cuda" or (backend is None and bool(meta.get("nvcc"))):
+                        return str(alt)
         except (OSError, ValueError, TypeError):
             pass
     return str(primary)
@@ -396,8 +398,18 @@ def _prepend_partner_lib_dirs(env: dict, exe_path: str) -> dict:
     except (OSError, ValueError, TypeError):
         pass
     dirs.append(str(exe_dir))
-    key_name = "PATH" if windows() else "LD_LIBRARY_PATH"
-    existing = [p for p in str(out.get(key_name) or "").split(os.pathsep) if p]
+    if windows():
+        path_keys = [k for k in out if str(k).upper() == "PATH"]
+        key_name = path_keys[0] if path_keys else "PATH"
+        existing = []
+        for k in path_keys:
+            existing.extend(p for p in str(out.get(k) or "").split(os.pathsep) if p)
+        for k in path_keys:
+            if k != key_name:
+                out.pop(k, None)
+    else:
+        key_name = "LD_LIBRARY_PATH"
+        existing = [p for p in str(out.get(key_name) or "").split(os.pathsep) if p]
     seen: set[str] = set()
     parts: list[str] = []
     for d in dirs:
@@ -422,11 +434,12 @@ def _prepend_partner_lib_dirs(env: dict, exe_path: str) -> dict:
     return out
 
 
-_JOBS: list = []
+_KILL_JOB = None   # one shared job object (kept open for the life of this process)
 
 
 def _attach_kill_job(proc) -> bool:
     """Windows: kill `proc` (and its children) if this process ends unexpectedly (JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)."""
+    global _KILL_JOB
     if not windows():
         return False
     try:
@@ -450,16 +463,18 @@ def _attach_kill_job(proc) -> bool:
         k32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
         k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
         k32.CloseHandle.argtypes = [wintypes.HANDLE]
-        job = k32.CreateJobObjectW(None, None)
-        if not job:
+        if _KILL_JOB is None:
+            job = k32.CreateJobObjectW(None, None)
+            if not job:
+                return False
+            info = Extended()
+            info.Basic.LimitFlags = 0x2000                  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            if not k32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info)):
+                k32.CloseHandle(job)
+                return False
+            _KILL_JOB = job
+        if not k32.AssignProcessToJobObject(_KILL_JOB, int(proc._handle)):
             return False
-        info = Extended()
-        info.Basic.LimitFlags = 0x2000                      # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-        if not k32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info)) or \
-                not k32.AssignProcessToJobObject(job, int(proc._handle)):   # (9: JobObjectExtendedLimitInformation)
-            k32.CloseHandle(job)
-            return False
-        _JOBS.append(job)
         return True
     except (AttributeError, OSError, TypeError, ValueError):
         return False
@@ -641,6 +656,7 @@ def engine_class(base, wait_gpu_release):
                             "DS4_RHELPER_LATE": "0", "DS4_RHELPER_SKIP_OUT": skip}
             raw_cpus = list(m.get("cpus") or [])
             cpus = [c for c in raw_cpus if hasattr(os, "sched_setaffinity")]
+            shown_cpus = raw_cpus if windows() else cpus
 
             def helper_pre():
                 end_with_parent()
@@ -666,7 +682,7 @@ def engine_class(base, wait_gpu_release):
             lenv = _prepend_partner_lib_dirs(lenv, exe)
             what = "the experts its VRAM does not hold" if m.get("experts") == "cold" else "its most-routed experts"
             print(f"[maya] two GPUs: the model on the AMD GPU, the NVIDIA card computes {what} for it"
-                  f"{' on CPUs ' + ','.join(map(str, cpus)) if cpus else ''} (its log: {part_log})", flush=True)
+                  f"{' on CPUs ' + ','.join(map(str, shown_cpus)) if shown_cpus else ''} (its log: {part_log})", flush=True)
             ready = threading.Event()
             threading.Thread(target=self._watch_load, args=(ready,), daemon=True).start()
             try:
@@ -723,6 +739,7 @@ def engine_class(base, wait_gpu_release):
                 hargs.extend(["--mtp", mtp_path])
             raw_cpus = list(m.get("cpus") or [])
             cpus = [c for c in raw_cpus if hasattr(os, "sched_setaffinity")]
+            shown_cpus = raw_cpus if windows() else cpus
 
             def helper_pre():
                 end_with_parent()
@@ -748,7 +765,7 @@ def engine_class(base, wait_gpu_release):
             lenv.setdefault("MAYA_NC_RHELPER_MODE", experts)
             lenv = _prepend_partner_lib_dirs(lenv, exe)
             print(f"[maya] two GPUs (NemoChonk): lead on {lead_label}, {helper_label} serves MoE experts "
-                  f"(mode={experts}{', CPUs ' + ','.join(map(str, cpus)) if cpus else ''}; log: {part_log})",
+                  f"(mode={experts}{', CPUs ' + ','.join(map(str, shown_cpus)) if shown_cpus else ''}; log: {part_log})",
                   flush=True)
             ready = threading.Event()
             threading.Thread(target=self._watch_load, args=(ready,), daemon=True).start()

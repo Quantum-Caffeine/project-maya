@@ -48,11 +48,23 @@ def is_exl3(cfg: dict) -> bool:
 
 
 def cuda_exe(cfg: dict) -> Path:
-    """The CUDA build of maya beside the config's HIP build (build-hip/maya -> build-cuda/maya), or "mixed_exe"."""
+    """The CUDA build of maya beside the config's HIP build (build-hip/maya -> build-cuda/maya), or "mixed_exe".
+    A CUDA-primary install compiled into build/ (its MAYA-BUILD.json has nvcc, no backend) is accepted too."""
     if cfg.get("mixed_exe"):
         return Path(cfg["mixed_exe"])
     exe = Path(cfg["exe"]).resolve()
-    return exe.parents[1] / "build-cuda" / exe.name
+    primary = exe.parents[1] / "build-cuda" / exe.name
+    if not primary.is_file():
+        try:
+            meta = json.loads((exe.parents[1] / "build" / "MAYA-BUILD.json").read_text(encoding="utf-8"))
+            alt = exe.parents[1] / "build" / exe.name
+            if isinstance(meta, dict) and alt.is_file():
+                backend = meta.get("backend")
+                if backend == "cuda" or (backend is None and bool(meta.get("nvcc"))):
+                    return alt
+        except (OSError, ValueError, TypeError):
+            pass
+    return primary
 
 
 def helper_exe(cfg: dict) -> Path:
