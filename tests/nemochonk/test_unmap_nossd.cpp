@@ -300,6 +300,8 @@ void test_model_backends(const std::string & model_path) {
         gopt.n_ctx     = 64;
         gopt.n_seq_max = 1;
         gopt.kv        = "f32";
+        gopt.allow_ssd = true;
+        gopt.allow_ssd_set = true;
         auto gpu_be = nc::make_cuda_backend(*m3, gopt);
         const auto bi = gpu_be->info();
         if (bi.experts_total > bi.experts_vram + bi.experts_ram) {
@@ -308,6 +310,71 @@ void test_model_backends(const std::string & model_path) {
             std::vector<float> gpu_logits;
             run_gpu_once(*gpu_be, gpu_logits);
         }
+        set_env_var("MAYA_NC_GPU_EXPERTS_VRAM", nullptr);
+        set_env_var("MAYA_NC_GPU_EXPERTS_RAM", nullptr);
+    }
+
+    // Case D: default refuses SSD spill; MAYA_NC_ALLOW_SSD=1 permits it; --no-ssd overrides env
+    {
+        auto m4 = nc::model::load(model_path);
+        set_env_var("MAYA_NC_GPU_EXPERTS_VRAM", "0");
+        set_env_var("MAYA_NC_GPU_EXPERTS_RAM", "0");
+        set_env_var("MAYA_NC_ALLOW_SSD", nullptr);
+        {
+            nc::cuda_backend_options gopt;
+            gopt.devices   = {0};
+            gopt.n_ctx     = 64;
+            gopt.n_seq_max = 1;
+            gopt.kv        = "f32";
+            bool threw = false;
+            std::string msg;
+            try {
+                auto gpu_be = nc::make_cuda_backend(*m4, gopt);
+            } catch (const nc::ssd_offload_refused & e) {
+                threw = true;
+                msg = e.what();
+            }
+            check(threw && msg.find("SSD offload blocked") != std::string::npos &&
+                  msg.find("--allow-ssd") != std::string::npos,
+                  "default refuses SSD offload with actionable message", msg);
+        }
+        set_env_var("MAYA_NC_ALLOW_SSD", "1");
+        {
+            nc::cuda_backend_options gopt;
+            gopt.devices   = {0};
+            gopt.n_ctx     = 64;
+            gopt.n_seq_max = 1;
+            gopt.kv        = "f32";
+            bool ok = false;
+            try {
+                auto gpu_be = nc::make_cuda_backend(*m4, gopt);
+                ok = (gpu_be != nullptr);
+            } catch (...) {
+                ok = false;
+            }
+            check(ok, "MAYA_NC_ALLOW_SSD=1 permits SSD offload");
+        }
+        {
+            nc::cuda_backend_options gopt;
+            gopt.devices   = {0};
+            gopt.n_ctx     = 64;
+            gopt.n_seq_max = 1;
+            gopt.kv        = "f32";
+            gopt.allow_ssd = false;
+            gopt.allow_ssd_set = true;
+            bool threw = false;
+            std::string msg;
+            try {
+                auto gpu_be = nc::make_cuda_backend(*m4, gopt);
+            } catch (const nc::ssd_offload_refused & e) {
+                threw = true;
+                msg = e.what();
+            }
+            check(threw && msg.find("SSD offload blocked") != std::string::npos &&
+                  msg.find("--allow-ssd") != std::string::npos,
+                  "--no-ssd overrides MAYA_NC_ALLOW_SSD=1", msg);
+        }
+        set_env_var("MAYA_NC_ALLOW_SSD", nullptr);
         set_env_var("MAYA_NC_GPU_EXPERTS_VRAM", nullptr);
         set_env_var("MAYA_NC_GPU_EXPERTS_RAM", nullptr);
     }

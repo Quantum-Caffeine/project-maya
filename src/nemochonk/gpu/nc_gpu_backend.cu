@@ -19857,6 +19857,7 @@ class cuda_backend final : public backend {
   public:
     cuda_backend(const model & m, const cuda_backend_options & opt) : m_(m), opt_(opt) {
         const hparams & hp = m.hp;
+        const bool allow_ssd = opt.allow_ssd_set ? opt.allow_ssd : (opt.allow_ssd || env_flag("MAYA_NC_ALLOW_SSD") == 1);
         E_ = hp.n_embd;
         S_ = hp.hc_mult;
         H_ = hp.n_head;
@@ -23282,6 +23283,37 @@ class cuda_backend final : public backend {
                 ram_bytes_ += (uint64_t) ssd_slots * max_exp_pair_bytes;
             };
 
+            if (!allow_ssd && !use_vram_stage_ && !mixed_helper_ &&
+                total_offload_bytes > ram_exp_rem && max_exp_pair_bytes > 0) {
+                const uint64_t deficit_bytes = total_offload_bytes - ram_exp_rem;
+                const uint64_t est_ssd_exps =
+                    (deficit_bytes + max_exp_pair_bytes - 1ull) / max_exp_pair_bytes;
+                const double gib = 1.0 / (double) (1ull << 30);
+                char sbuf[512];
+                std::snprintf(sbuf, sizeof(sbuf),
+                              "SSD offload blocked: ~%llu experts (%.2f GiB) would spill to SSD; "
+                              "off-VRAM experts need %.2f GiB RAM but RAM budget is %.2f GiB",
+                              (unsigned long long) est_ssd_exps,
+                              (double) deficit_bytes * gib,
+                              (double) total_offload_bytes * gib,
+                              (double) ram_exp_rem * gib);
+                std::string msg = sbuf;
+                if (ram_avail != ~uint64_t{0} && ram_avail > 0) {
+                    std::snprintf(sbuf, sizeof(sbuf), "; physical free RAM %.2f GiB",
+                                  (double) ram_avail * gib);
+                    msg += sbuf;
+                }
+                const uint64_t commit_avail = host_commit_limit_bytes();
+                if (commit_avail != ~uint64_t{0} && commit_avail > 0) {
+                    std::snprintf(sbuf, sizeof(sbuf), "; commit available %.2f GiB",
+                                  (double) commit_avail * gib);
+                    msg += sbuf;
+                }
+                msg += "; close background apps, increase RAM/pagefile or --ram-gb, "
+                       "or pass --allow-ssd (or MAYA_NC_ALLOW_SSD=1) to allow slow SSD streaming";
+                free_device_and_host_resources();
+                throw nc::ssd_offload_refused(msg);
+            }
             if (!use_vram_stage_ && !mixed_helper_ && total_offload_bytes > ram_exp_rem && max_exp_pair_bytes > 0) {
 #if defined(MAYA_USE_HIP)
                 const bool no_sdma_ring = (want_sdma_slots == 0);
@@ -23455,6 +23487,29 @@ class cuda_backend final : public backend {
                 devs_[0].vram_drafter += (delta_m > exp_help_b) ? (delta_m - exp_help_b) : 0u;
             }
             any_ssd_ = any_ssd;
+            if (!allow_ssd && !use_vram_stage_ && (any_ssd || exp_ssd_cnt > 0)) {
+                uint64_t ssd_experts = 0;
+                for (const auto & l : layers_) {
+                    for (uint8_t tr : l.exp_tier) {
+                        if (tr == 2u) { ++ssd_experts; }
+                    }
+                }
+                if (mtp_) {
+                    for (uint8_t tr : mtp_layer_.exp_tier) {
+                        if (tr == 2u) { ++ssd_experts; }
+                    }
+                }
+                char sbuf[512];
+                std::snprintf(sbuf, sizeof(sbuf),
+                              "SSD offload blocked: %llu routed experts (%.2f GiB) spilled to SSD; "
+                              "pass --allow-ssd (or MAYA_NC_ALLOW_SSD=1) to allow slow SSD streaming, "
+                              "or increase VRAM/RAM (e.g. --ram-gb)",
+                              (unsigned long long) ssd_experts,
+                              (double) ssd_bytes_total / (double) (1ull << 30));
+                std::string msg = sbuf;
+                free_device_and_host_resources();
+                throw nc::ssd_offload_refused(msg);
+            }
             if (any_host_stage) {
                 const uint64_t up_st = max_exp_up_stride;
                 const uint64_t dn_st = max_exp_dn_stride;
@@ -26076,6 +26131,140 @@ class cuda_backend final : public backend {
         load_stage_.release();
     }
 
+    void free_device_and_host_resources() {
+        if (rhelper_lead_) {
+            if (rh_.hdr) {
+                if (env_flag("MAYA_NC_RH_STATS") == 1 && rhelper_calls_ > 0) {
+                    std::fprintf(stderr,
+                                 "maya-nemochonk: rhelper lead stats: calls=%llu d2h_wait=%.2fms cpu=%.2fms rh_wait=%.2fms merge=%.2fms prom=%.2fms(%llu) cpu_exps=%llu rh_exps=%llu zero_rh=%llu\n",
+                                 (unsigned long long) rhelper_calls_,
+                                 (double) rh_stat_d2h_ns_ * 1e-6,
+                                 (double) rh_stat_cpu_ns_ * 1e-6,
+                                 (double) rh_stat_wait_ns_ * 1e-6,
+                                 (double) rh_stat_merge_ns_ * 1e-6,
+                                 (double) rh_stat_prom_ns_ * 1e-6,
+                                 (unsigned long long) rh_stat_prom_swaps_,
+                                 (unsigned long long) rh_stat_cpu_exps_,
+                                 (unsigned long long) rh_stat_rh_exps_,
+                                 (unsigned long long) rh_stat_zero_rh_);
+                }
+                rh_.hdr->quit.store(1u, std::memory_order_release);
+                if (rh_.pinned_gpu && !devs_.empty()) {
+                    (void) cudaSetDevice(devs_[0].runtime);
+                    (void) cudaHostUnregister(rh_.base);
+                    (void) cudaGetLastError();
+                }
+            }
+            rh_.close();
+            rhelper_lead_ = false;
+        }
+        for (DevCtx & d : devs_) {
+            cudaSetDevice(d.runtime);
+            for (int i = 0; i < 2; ++i) {
+                if (d.ev_req[i])  { cudaEventDestroy(d.ev_req[i]);  d.ev_req[i]  = nullptr; }
+                if (d.ev_done[i]) { cudaEventDestroy(d.ev_done[i]); d.ev_done[i] = nullptr; }
+            }
+            if (d.stream) { cudaStreamDestroy(d.stream); d.stream = nullptr; }
+            if (d.ar_stream) { cudaStreamDestroy(d.ar_stream); d.ar_stream = nullptr; }
+            if (d.ev_ar_start) { cudaEventDestroy(d.ev_ar_start); d.ev_ar_start = nullptr; }
+            if (d.ev_ar_rt_start) { cudaEventDestroy(d.ev_ar_rt_start); d.ev_ar_rt_start = nullptr; }
+            if (d.ev_ar_ffn_start) { cudaEventDestroy(d.ev_ar_ffn_start); d.ev_ar_ffn_start = nullptr; }
+            if (d.ev_ar_done) { cudaEventDestroy(d.ev_ar_done); d.ev_ar_done = nullptr; }
+            if (d.ev_ar_rt_done) { cudaEventDestroy(d.ev_ar_rt_done); d.ev_ar_rt_done = nullptr; }
+            if (d.ev_ar_ffn_done) { cudaEventDestroy(d.ev_ar_ffn_done); d.ev_ar_ffn_done = nullptr; }
+#if defined(MAYA_USE_HIP)
+            if (d.ev_rids_ready)     { cudaEventDestroy(d.ev_rids_ready);     d.ev_rids_ready = nullptr; }
+            if (d.ev_rids_done)      { cudaEventDestroy(d.ev_rids_done);      d.ev_rids_done = nullptr; }
+            for (int i = 0; i < 2; ++i) {
+                if (d.ev_copy_done[i]) { cudaEventDestroy(d.ev_copy_done[i]); d.ev_copy_done[i] = nullptr; }
+                if (d.ev_comp_done[i]) { cudaEventDestroy(d.ev_comp_done[i]); d.ev_comp_done[i] = nullptr; }
+            }
+            if (d.copy_stream) { cudaStreamDestroy(d.copy_stream); d.copy_stream = nullptr; }
+#endif
+            if (d.copy_d2h_stream) { cudaStreamDestroy(d.copy_d2h_stream); d.copy_d2h_stream = nullptr; }
+            if (d.copy_h2d_stream) { cudaStreamDestroy(d.copy_h2d_stream); d.copy_h2d_stream = nullptr; }
+            if (d.ev_pack) { cudaEventDestroy(d.ev_pack); d.ev_pack = nullptr; }
+            if (d.ev_ids) { cudaEventDestroy(d.ev_ids); d.ev_ids = nullptr; }
+            if (d.ev_vram_meta) { cudaEventDestroy(d.ev_vram_meta); d.ev_vram_meta = nullptr; }
+            if (d.ev_vram_meta_done) { (void) cudaEventDestroy(d.ev_vram_meta_done); d.ev_vram_meta_done = nullptr; }
+            if (d.ev_moe_start) { cudaEventDestroy(d.ev_moe_start); d.ev_moe_start = nullptr; }
+            for (int e = 0; e < 4; ++e) {
+                if (d.ev_d2h[e]) { cudaEventDestroy(d.ev_d2h[e]); d.ev_d2h[e] = nullptr; }
+            }
+            if (d.ev_h2d_done) { cudaEventDestroy(d.ev_h2d_done); d.ev_h2d_done = nullptr; }
+            if (d.ev_h2d_done1) { cudaEventDestroy(d.ev_h2d_done1); d.ev_h2d_done1 = nullptr; }
+            if (d.ev_stage_meta_all_h2d) { (void) cudaEventDestroy(d.ev_stage_meta_all_h2d); d.ev_stage_meta_all_h2d = nullptr; }
+            for (int b = 0; b < DevCtx::kStageMaxBanks; ++b) {
+                if (d.ev_stage_h2d[b]) { cudaEventDestroy(d.ev_stage_h2d[b]); d.ev_stage_h2d[b] = nullptr; }
+                if (d.ev_stage_done[b]) { cudaEventDestroy(d.ev_stage_done[b]); d.ev_stage_done[b] = nullptr; }
+            }
+            for (float * p : d.ws.allocs) { if (p) cudaFree(p); }
+            for (nc_sumexp_t * p : d.ws.allocs_d) { if (p) cudaFree(p); }
+            for (int32_t * p : d.ws.allocs_i) { if (p) cudaFree(p); }
+            if (d.ws.embd_row_d) { cudaFree(d.ws.embd_row_d); d.ws.embd_row_d = nullptr; }
+            if (d.ws.ev_embd_h2d) { cudaEventDestroy(d.ws.ev_embd_h2d); d.ws.ev_embd_h2d = nullptr; }
+            if (d.ablate_dir) { cudaFree(d.ablate_dir); d.ablate_dir = nullptr; }
+#if defined(MAYA_USE_SYCL)
+            for (int i = 0; i < 2; ++i) {
+                if (d.ev_copy_done[i]) { cudaEventDestroy(d.ev_copy_done[i]); d.ev_copy_done[i] = nullptr; }
+                if (d.ev_comp_done[i]) { cudaEventDestroy(d.ev_comp_done[i]); d.ev_comp_done[i] = nullptr; }
+            }
+            if (d.ev_rids_ready) { cudaEventDestroy(d.ev_rids_ready); d.ev_rids_ready = nullptr; }
+            if (d.copy_stream) { cudaStreamDestroy(d.copy_stream); d.copy_stream = nullptr; }
+            if (d.ws.w16) { cudaFree(d.ws.w16); d.ws.w16 = nullptr; }
+            if (d.ws.blas) { cublasDestroy(d.ws.blas); d.ws.blas = nullptr; }
+#endif
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+            if (d.ws.w32) { cudaFree(d.ws.w32); d.ws.w32 = nullptr; }
+            if (d.ws.blas) { cublasDestroy(d.ws.blas); d.ws.blas = nullptr; }
+#endif
+            d.ws.allocs.clear();
+            d.ws.allocs_d.clear();
+            d.ws.allocs_i.clear();
+        }
+        for (auto & kv : allocs_) {
+            cudaSetDevice(devs_[(size_t) kv.first].runtime);
+            cudaFree(kv.second);
+        }
+        allocs_.clear();
+        for (void * hp : host_pinned_allocs_) {
+            if (hp) { cudaFreeHost(hp); }
+        }
+        host_pinned_allocs_.clear();
+#if defined(MAYA_USE_SYCL)
+        for (void * pr : plain_ram_allocs_) {
+            ::maya::sycl_compat::nc::plain_ram_free(pr);
+        }
+        plain_ram_allocs_.clear();
+#endif
+#if !defined(MAYA_USE_SYCL)
+        if (!host_reg_ptrs_.empty()) {
+            (void) cudaSetDevice(devs_.empty() ? 0 : devs_[0].runtime);
+            for (void * rp : host_reg_ptrs_) {
+                if (rp) { (void) cudaHostUnregister(rp); }
+            }
+            (void) cudaGetLastError();
+            host_reg_ptrs_.clear();
+        }
+#endif
+        for (void * pp : host_plain_allocs_) {
+#ifdef _WIN32
+            if (pp) { _aligned_free(pp); }
+#else
+            if (pp) { std::free(pp); }
+#endif
+        }
+        host_plain_allocs_.clear();
+        if (h_streams_) {
+            cudaSetDevice(devs_.empty() ? 0 : devs_[0].runtime);
+            cudaFreeHost(h_streams_);
+            h_streams_ = nullptr;
+        }
+        host_regs_.clear();
+        load_stage_.release();
+        devs_.clear();
+    }
+
     ~cuda_backend() override {
         if (mixed_helper_ && !profile_path_.empty() && counters_.expert_lookups > 0) {
             save_expert_profile();
@@ -26159,29 +26348,6 @@ class cuda_backend final : public backend {
         }
         cpu_moe_full_graphs_.clear();
         drain_mixed_helper_if_needed();
-        if (rhelper_lead_ && rh_.hdr) {
-            if (env_flag("MAYA_NC_RH_STATS") == 1 && rhelper_calls_ > 0) {
-                std::fprintf(stderr,
-                             "maya-nemochonk: rhelper lead stats: calls=%llu d2h_wait=%.2fms cpu=%.2fms rh_wait=%.2fms merge=%.2fms prom=%.2fms(%llu) cpu_exps=%llu rh_exps=%llu zero_rh=%llu\n",
-                             (unsigned long long) rhelper_calls_,
-                             (double) rh_stat_d2h_ns_ * 1e-6,
-                             (double) rh_stat_cpu_ns_ * 1e-6,
-                             (double) rh_stat_wait_ns_ * 1e-6,
-                             (double) rh_stat_merge_ns_ * 1e-6,
-                             (double) rh_stat_prom_ns_ * 1e-6,
-                             (unsigned long long) rh_stat_prom_swaps_,
-                             (unsigned long long) rh_stat_cpu_exps_,
-                             (unsigned long long) rh_stat_rh_exps_,
-                             (unsigned long long) rh_stat_zero_rh_);
-            }
-            rh_.hdr->quit.store(1u, std::memory_order_release);
-            if (rh_.pinned_gpu && !devs_.empty()) {
-                (void) cudaSetDevice(devs_[0].runtime);
-                (void) cudaHostUnregister(rh_.base);
-                (void) cudaGetLastError();
-            }
-            rh_.close();
-        }
         for (auto & kv : mixed_graphs_) {
             if (kv.second.lead_exec) {
                 cudaSetDevice(devs_[0].runtime);
@@ -26218,108 +26384,7 @@ class cuda_backend final : public backend {
         for (auto & s : seqs_) {
             if (s) { free_seq(*s); }
         }
-        for (DevCtx & d : devs_) {
-            cudaSetDevice(d.runtime);
-            for (int i = 0; i < 2; ++i) {
-                if (d.ev_req[i])  { cudaEventDestroy(d.ev_req[i]);  d.ev_req[i]  = nullptr; }
-                if (d.ev_done[i]) { cudaEventDestroy(d.ev_done[i]); d.ev_done[i] = nullptr; }
-            }
-            if (d.stream) { cudaStreamDestroy(d.stream); d.stream = nullptr; }
-            if (d.ar_stream) { cudaStreamDestroy(d.ar_stream); d.ar_stream = nullptr; }
-            if (d.ev_ar_start) { cudaEventDestroy(d.ev_ar_start); d.ev_ar_start = nullptr; }
-            if (d.ev_ar_rt_start) { cudaEventDestroy(d.ev_ar_rt_start); d.ev_ar_rt_start = nullptr; }
-            if (d.ev_ar_ffn_start) { cudaEventDestroy(d.ev_ar_ffn_start); d.ev_ar_ffn_start = nullptr; }
-            if (d.ev_ar_done) { cudaEventDestroy(d.ev_ar_done); d.ev_ar_done = nullptr; }
-            if (d.ev_ar_rt_done) { cudaEventDestroy(d.ev_ar_rt_done); d.ev_ar_rt_done = nullptr; }
-            if (d.ev_ar_ffn_done) { cudaEventDestroy(d.ev_ar_ffn_done); d.ev_ar_ffn_done = nullptr; }
-#if defined(MAYA_USE_HIP)
-            if (d.ev_rids_ready)     { cudaEventDestroy(d.ev_rids_ready);     d.ev_rids_ready = nullptr; }
-            if (d.ev_rids_done)      { cudaEventDestroy(d.ev_rids_done);      d.ev_rids_done = nullptr; }
-            for (int i = 0; i < 2; ++i) {
-                if (d.ev_copy_done[i]) { cudaEventDestroy(d.ev_copy_done[i]); d.ev_copy_done[i] = nullptr; }
-                if (d.ev_comp_done[i]) { cudaEventDestroy(d.ev_comp_done[i]); d.ev_comp_done[i] = nullptr; }
-            }
-            if (d.copy_stream) { cudaStreamDestroy(d.copy_stream); d.copy_stream = nullptr; }
-#endif
-            if (d.copy_d2h_stream) { cudaStreamDestroy(d.copy_d2h_stream); d.copy_d2h_stream = nullptr; }
-            if (d.copy_h2d_stream) { cudaStreamDestroy(d.copy_h2d_stream); d.copy_h2d_stream = nullptr; }
-            if (d.ev_pack) { cudaEventDestroy(d.ev_pack); d.ev_pack = nullptr; }
-            if (d.ev_ids) { cudaEventDestroy(d.ev_ids); d.ev_ids = nullptr; }
-            if (d.ev_vram_meta) { cudaEventDestroy(d.ev_vram_meta); d.ev_vram_meta = nullptr; }
-            if (d.ev_vram_meta_done) { (void) cudaEventDestroy(d.ev_vram_meta_done); d.ev_vram_meta_done = nullptr; }
-            if (d.ev_moe_start) { cudaEventDestroy(d.ev_moe_start); d.ev_moe_start = nullptr; }
-            for (int e = 0; e < 4; ++e) {
-                if (d.ev_d2h[e]) { cudaEventDestroy(d.ev_d2h[e]); d.ev_d2h[e] = nullptr; }
-            }
-            if (d.ev_h2d_done) { cudaEventDestroy(d.ev_h2d_done); d.ev_h2d_done = nullptr; }
-            if (d.ev_h2d_done1) { cudaEventDestroy(d.ev_h2d_done1); d.ev_h2d_done1 = nullptr; }
-            if (d.ev_stage_meta_all_h2d) { (void) cudaEventDestroy(d.ev_stage_meta_all_h2d); d.ev_stage_meta_all_h2d = nullptr; }
-            for (int b = 0; b < DevCtx::kStageMaxBanks; ++b) {
-                if (d.ev_stage_h2d[b]) { cudaEventDestroy(d.ev_stage_h2d[b]); d.ev_stage_h2d[b] = nullptr; }
-                if (d.ev_stage_done[b]) { cudaEventDestroy(d.ev_stage_done[b]); d.ev_stage_done[b] = nullptr; }
-            }
-            for (float * p : d.ws.allocs) { if (p) cudaFree(p); }
-            for (nc_sumexp_t * p : d.ws.allocs_d) { if (p) cudaFree(p); }
-            for (int32_t * p : d.ws.allocs_i) { if (p) cudaFree(p); }
-            if (d.ws.embd_row_d) { cudaFree(d.ws.embd_row_d); d.ws.embd_row_d = nullptr; }
-            if (d.ws.ev_embd_h2d) { cudaEventDestroy(d.ws.ev_embd_h2d); d.ws.ev_embd_h2d = nullptr; }
-            if (d.ablate_dir) { cudaFree(d.ablate_dir); d.ablate_dir = nullptr; }
-#if defined(MAYA_USE_SYCL)
-            for (int i = 0; i < 2; ++i) {
-                if (d.ev_copy_done[i]) { cudaEventDestroy(d.ev_copy_done[i]); d.ev_copy_done[i] = nullptr; }
-                if (d.ev_comp_done[i]) { cudaEventDestroy(d.ev_comp_done[i]); d.ev_comp_done[i] = nullptr; }
-            }
-            if (d.ev_rids_ready) { cudaEventDestroy(d.ev_rids_ready); d.ev_rids_ready = nullptr; }
-            if (d.copy_stream) { cudaStreamDestroy(d.copy_stream); d.copy_stream = nullptr; }
-            if (d.ws.w16) { cudaFree(d.ws.w16); d.ws.w16 = nullptr; }
-            if (d.ws.blas) { cublasDestroy(d.ws.blas); d.ws.blas = nullptr; }
-#endif
-#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
-            if (d.ws.w32) { cudaFree(d.ws.w32); d.ws.w32 = nullptr; }
-            if (d.ws.blas) { cublasDestroy(d.ws.blas); d.ws.blas = nullptr; }
-#endif
-            d.ws.allocs.clear();
-            d.ws.allocs_d.clear();
-            d.ws.allocs_i.clear();
-        }
-        for (auto & kv : allocs_) {
-            cudaSetDevice(devs_[(size_t) kv.first].runtime);
-            cudaFree(kv.second);
-        }
-        for (void * hp : host_pinned_allocs_) {
-            if (hp) { cudaFreeHost(hp); }
-        }
-        host_pinned_allocs_.clear();
-#if defined(MAYA_USE_SYCL)
-        for (void * pr : plain_ram_allocs_) {
-            ::maya::sycl_compat::nc::plain_ram_free(pr);
-        }
-        plain_ram_allocs_.clear();
-#endif
-#if !defined(MAYA_USE_SYCL)
-        if (!host_reg_ptrs_.empty() && !devs_.empty()) {
-            (void) cudaSetDevice(devs_[0].runtime);
-            for (void * rp : host_reg_ptrs_) {
-                if (rp) { (void) cudaHostUnregister(rp); }
-            }
-            (void) cudaGetLastError();
-            host_reg_ptrs_.clear();
-        }
-#endif
-        for (void * pp : host_plain_allocs_) {
-#ifdef _WIN32
-            if (pp) { _aligned_free(pp); }
-#else
-            if (pp) { std::free(pp); }
-#endif
-        }
-        host_plain_allocs_.clear();
-        if (h_streams_) {
-            cudaSetDevice(devs_.empty() ? 0 : devs_[0].runtime);
-            cudaFreeHost(h_streams_);
-            h_streams_ = nullptr;
-        }
-        host_regs_.clear();
+        free_device_and_host_resources();
     }
 
     const backend_info & info() const override { return info_; }
