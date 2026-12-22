@@ -1370,5 +1370,76 @@ class NemoChonkAllowSsdTests(unittest.TestCase):
         self.assertIsNone(parse_cli([]).allow_ssd)
 
 
+class WindowsCmakePathTests(unittest.TestCase):
+    def test_cmake_path_and_toolkit_root_forward_slashes(self):
+        with mock.patch.object(maya, "WIN", True):
+            self.assertEqual(maya.cmake_path("C:\\Program Files\\NVIDIA\\nvcc.EXE"),
+                             "C:/Program Files/NVIDIA/nvcc.EXE")
+            self.assertEqual(maya.cmake_path(Path("C:\\llama\\src")), "C:/llama/src")
+            defs = maya.toolkit_root_defs(
+                "C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v13.5\\bin\\nvcc.EXE")
+            self.assertEqual(len(defs), 1)
+            self.assertTrue(defs[0].startswith("-DCUDAToolkit_ROOT="))
+            self.assertNotIn("\\", defs[0])
+            self.assertIn("C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v13.5", defs[0])
+        with mock.patch.object(maya, "WIN", False):
+            self.assertEqual(maya.cmake_path("C:\\Program Files\\NVIDIA\\nvcc.EXE"),
+                             "C:\\Program Files\\NVIDIA\\nvcc.EXE")
+
+    def test_compile_engine_uses_forward_slash_defs_and_fresh_on_stale_cache(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            build = root / "build"
+            build.mkdir()
+            cache = build / "CMakeCache.txt"
+            cache.write_text("CMAKE_CUDA_COMPILER:STRING=C:\\Program Files\\NVIDIA\\bin\\nvcc.EXE\n",
+                             encoding="utf-8")
+            captured = {}
+
+            def fake_steps(conf, build_cmd, env, script, **kw):
+                captured["conf"] = list(conf)
+                return False
+
+            def which(name):
+                return {"ninja": "C:\\Tools\\ninja.EXE", "cl.exe": "C:\\VS\\VC\\bin\\cl.exe"}.get(name)
+
+            nvcc = "C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v13.5\\bin\\nvcc.EXE"
+            with mock.patch.object(maya, "WIN", True), \
+                 mock.patch.object(maya, "ROOT", root), \
+                 mock.patch.object(maya, "BUILD", build), \
+                 mock.patch.object(maya, "STAMP", build / "MAYA-BUILD.json"), \
+                 mock.patch.object(maya, "pick_cmake", return_value="cmake"), \
+                 mock.patch.object(maya, "cached_generator", return_value=None), \
+                 mock.patch.object(maya, "venv_tool", return_value=None), \
+                 mock.patch.object(maya.shutil, "which", side_effect=which), \
+                 mock.patch.object(maya.S, "ARM", False), \
+                 mock.patch.object(maya, "mem_gb", return_value=(64.0, 60.0)), \
+                 mock.patch.object(maya, "cmake_steps", side_effect=fake_steps), \
+                 mock.patch.object(maya, "read_json", return_value={}), \
+                 mock.patch.object(maya, "cuda_lib_dirs", return_value=[]), \
+                 mock.patch.object(maya, "exe_for_target", return_value=root / "maya.exe"), \
+                 mock.patch.object(maya, "ok", lambda *a: None), \
+                 mock.patch.object(maya, "say", lambda *a: None):
+                meta = maya.compile_engine([89], [0], nvcc, "cl.exe", "C:\\llama\\src", "src-hash")
+                conf_stale = captured["conf"]
+                cache.write_text("CMAKE_CUDA_COMPILER:STRING=C:/Program Files/NVIDIA/bin/nvcc.EXE\n",
+                                 encoding="utf-8")
+                maya.compile_engine([89], [0], nvcc, "cl.exe", "C:\\llama\\src", "src-hash")
+                conf_clean = captured["conf"]
+            self.assertIsNotNone(meta)
+            self.assertIn("-DCMAKE_CUDA_COMPILER="
+                          "C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v13.5/bin/nvcc.EXE", conf_stale)
+            self.assertIn("-DCMAKE_MAKE_PROGRAM=C:/Tools/ninja.EXE", conf_stale)
+            self.assertIn("-DMAYA_GGML_DIR=C:/llama/src", conf_stale)
+            self.assertIn("-DCMAKE_CUDA_HOST_COMPILER=C:/VS/VC/bin/cl.exe", conf_stale)
+            root_defs = [x for x in conf_stale if x.startswith("-DCUDAToolkit_ROOT=")]
+            self.assertEqual(len(root_defs), 1)
+            self.assertNotIn("\\", root_defs[0])
+            self.assertIn("C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v13.5", root_defs[0])
+            self.assertFalse(any("\\" in x for x in conf_stale if x.startswith("-D")))
+            self.assertIn("--fresh", conf_stale)
+            self.assertNotIn("--fresh", conf_clean)
+
+
 if __name__ == "__main__":
     unittest.main()
