@@ -157,6 +157,39 @@ bool import_block(int memfd, size_t bytes, int dev, uint8_t*& gpu, size_t& piece
 }  // namespace
 #endif
 
+#ifdef _WIN32
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+namespace {
+struct GlmWinHighResTimer {
+    HANDLE h = nullptr;
+    GlmWinHighResTimer() {
+        h = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    }
+    ~GlmWinHighResTimer() {
+        if (h != nullptr) CloseHandle(h);
+    }
+    GlmWinHighResTimer(const GlmWinHighResTimer&) = delete;
+    GlmWinHighResTimer& operator=(const GlmWinHighResTimer&) = delete;
+};
+void glm_win_sleep_us(uint32_t us) {
+    thread_local GlmWinHighResTimer timer;
+    if (timer.h == nullptr) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        return;
+    }
+    LARGE_INTEGER due{};
+    due.QuadPart = -static_cast<LONGLONG>(us) * 10LL;
+    if (!SetWaitableTimer(timer.h, &due, 0, nullptr, nullptr, FALSE)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        return;
+    }
+    WaitForSingleObject(timer.h, INFINITE);
+}
+}  // namespace
+#endif
+
 int main(int argc, char** argv) {
 #if !defined(__linux__) && !defined(_WIN32)
     std::fprintf(stderr, "maya-glm-helper: Linux and Windows only\n");
@@ -459,6 +492,9 @@ int main(int argc, char** argv) {
     maya::core::GlmExpertHelper h;
     int n_embd = 0;
     uint32_t last = c->rep.load(std::memory_order_acquire);
+#ifdef _WIN32
+    auto last_active = std::chrono::steady_clock::now();
+#endif
     for (;;) {
         uint32_t seq = 0;
         for (uint64_t spin = 0;; ++spin) {
@@ -478,7 +514,13 @@ int main(int argc, char** argv) {
                 return 0;
             }
 #endif
+#ifdef _WIN32
+            if ((spin & 0xfffu) == 0xfffu &&
+                std::chrono::steady_clock::now() - last_active >= std::chrono::milliseconds(250))
+                glm_win_sleep_us(250u);
+#else
             if (spin > (1ull << 24)) std::this_thread::sleep_for(std::chrono::microseconds(20));   // (idle a while)
+#endif
 #if defined(__x86_64__) || defined(_M_X64)
 #if defined(_MSC_VER)
             _mm_pause();
@@ -604,6 +646,9 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "maya-glm-helper: %s\n", err.c_str());
         }
         c->rep.store(seq, std::memory_order_release);
+#ifdef _WIN32
+        last_active = std::chrono::steady_clock::now();
+#endif
     }
 #endif
 }
