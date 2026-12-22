@@ -4191,13 +4191,18 @@ def arch_setting(archs) -> str:
     return ";".join(str(x) for x in archs)
 
 
+def cmake_path(p) -> str:
+    """Forward-slash path for CMake -D variables on Windows (avoids \\P etc. escape errors in generated .cmake files)."""
+    return str(p).replace("\\", "/") if WIN else str(p)
+
+
 def toolkit_root_defs(nvcc) -> list:
     """CUDAToolkit_ROOT for the toolkit whose nvcc builds the engine.  Without it CMake can take cudart and cuBLAS from
     another toolkit: with --nvcc /opt/cuda-13.0/bin/nvcc on Ubuntu 24.04 that also has the distribution's CUDA 12.0
     (nvidia-cuda-toolkit), the engine was compiled with the 13.0 headers but linked libcudart.so.12 from
     /usr/lib/x86_64-linux-gnu.  The distribution's own nvcc (/usr/bin) keeps CMake's search as before (Strata #1359)."""
     root = Path(nvcc).resolve().parent.parent
-    return [] if root == Path("/usr") else [f"-DCUDAToolkit_ROOT={root}"]
+    return [] if root == Path("/usr") else [f"-DCUDAToolkit_ROOT={cmake_path(root)}"]
 
 
 def compile_engine(archs, gpu_ids, nvcc, host_compiler, llama: Path, src: str, soft=False,
@@ -4231,16 +4236,24 @@ def compile_engine(archs, gpu_ids, nvcc, host_compiler, llama: Path, src: str, s
     ninja = venv_tool("ninja") or shutil.which("ninja")
     conf = [cmake]
     if ninja and gen in (None, "Ninja"):
-        conf += ["-G", "Ninja", f"-DCMAKE_MAKE_PROGRAM={ninja}"]
+        conf += ["-G", "Ninja", f"-DCMAKE_MAKE_PROGRAM={cmake_path(ninja)}"]
     cuda_archs = arch_setting(archs)
     conf += ["-S", str(ROOT), "-B", str(BUILD), "-DCMAKE_BUILD_TYPE=Release",
              "-DMAYA_ENABLE_CUDA=ON", f"-DCMAKE_CUDA_ARCHITECTURES={cuda_archs}",
              "-DMAYA_NATIVE_EXPERTS=ON", "-DMAYA_BUILD_TESTS=OFF",
-             f"-DCMAKE_CUDA_COMPILER={nvcc}", *toolkit_root_defs(nvcc), f"-DMAYA_GGML_DIR={llama}"]
+             f"-DCMAKE_CUDA_COMPILER={cmake_path(nvcc)}", *toolkit_root_defs(nvcc),
+             f"-DMAYA_GGML_DIR={cmake_path(llama)}"]
     if S.ARM and S.arm_cpu_arch():
         conf.append(f"-DGGML_CPU_ARM_ARCH={S.arm_cpu_arch()}")
     if host_compiler:
-        conf.append(f"-DCMAKE_CUDA_HOST_COMPILER={shutil.which(host_compiler) or host_compiler}")
+        conf.append(f"-DCMAKE_CUDA_HOST_COMPILER={cmake_path(shutil.which(host_compiler) or host_compiler)}")
+    if WIN and (BUILD / "CMakeCache.txt").is_file():
+        try:
+            if re.search(r"^CMAKE_CUDA_COMPILER:[^=\n]*=.*\\",
+                         (BUILD / "CMakeCache.txt").read_text(errors="replace"), re.M):
+                conf.append("--fresh")
+        except OSError:
+            pass
     # (CMake's compiler checks see only the chosen cards, numbered as nvidia-smi numbers them)
     env = dict(os.environ, CUDA_DEVICE_ORDER="PCI_BUS_ID", CUDA_VISIBLE_DEVICES=",".join(str(i) for i in gpu_ids))
     # nvcc takes 2-4 GB per job on the big kernels: half the threads, and no more jobs than RAM / 4 GB
@@ -6578,12 +6591,13 @@ def compile_vision(pc, meta, llama: Path, src: str) -> bool:
     elif not metal:                                    # (macOS: ggml builds its Metal backend by default, no CUDA)
         conf += ["-DMAYA_VISION_CUDA=ON", "-DMAYA_VISION_HIP=OFF",
                  "-DCMAKE_CUDA_ARCHITECTURES=" + ";".join(str(x) for x in archs),
-                 f"-DCMAKE_CUDA_COMPILER={meta.get('nvcc') or pc['nvcc']}",
+                 f"-DCMAKE_CUDA_COMPILER={cmake_path(meta.get('nvcc') or pc['nvcc'])}",
                  *toolkit_root_defs(meta.get('nvcc') or pc['nvcc'])]
         if S.ARM and S.arm_cpu_arch():
             conf.append(f"-DGGML_CPU_ARM_ARCH={S.arm_cpu_arch()}")
     if meta.get("host_compiler") and not metal and not hip:
-        conf.append(f"-DCMAKE_CUDA_HOST_COMPILER={shutil.which(meta['host_compiler']) or meta['host_compiler']}")
+        conf.append(f"-DCMAKE_CUDA_HOST_COMPILER="
+                    f"{cmake_path(shutil.which(meta['host_compiler']) or meta['host_compiler'])}")
     jobs = max(2, min((os.cpu_count() or 4) // 2, int(mem_gb()[0] // 4) or 2))
     say("  Compiling the vision encoder (llama.cpp's image library with ggml's " +
         ("Metal backend: a minute or two" if metal else ("HIP" if hip else "CUDA") + " kernels: " + VISION_BUILD_TIME) +
