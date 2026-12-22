@@ -1006,6 +1006,7 @@ NEMOCHONK_IDX_F16_ROW = 256
 NEMOCHONK_IDX_Q8_ROW = 136
 NEMOCHONK_KEPT_FLAGS = ("--cpu-threads", "--reserve-gb", "--prefill-chunk", "--ram-gb", "--expert-cache",
                         "--layer-split", "--eos", "--spec-min-p", "--kv-streaming", "--kv-resident")
+NEMOCHONK_KEPT_BOOL_FLAGS = ("--allow-ssd", "--no-ssd")
 
 
 def nemochonk_normalize_kv(kv: str | None) -> str:
@@ -7192,6 +7193,28 @@ def keep_args(old: list, new: list, flags: tuple) -> list:
             new += [flag, v]
         kept.append(f"{flag} {v}")
     return kept
+
+
+def keep_bool_args(old: list, new: list, flags: tuple) -> list:
+    """Boolean engine flags `flags` present in `old`: added to `new` (without duplicating one already there); returns
+    what was kept.  Unlike keep_args, these take no value."""
+    kept = []
+    for flag in flags:
+        if flag not in old:
+            continue
+        if flag not in new:
+            new.append(flag)
+        kept.append(flag)
+    return kept
+
+
+def set_nemochonk_allow_ssd(args: list, mode: str) -> str:
+    """--allow-ssd on|off in place: strips existing --allow-ssd / --no-ssd; on adds --allow-ssd."""
+    args[:] = [x for x in args if x not in ("--allow-ssd", "--no-ssd")]
+    if mode == "on":
+        args.append("--allow-ssd")
+        return "on (--allow-ssd)"
+    return "off (refuse SSD spill)"
 
 
 def same_cuda_flash_service(old: dict, cfg: dict) -> bool:
@@ -16659,7 +16682,13 @@ def write_config_nemochonk(a, pc: dict, meta: dict | None, gguf: Path, tok: Path
     flags = nemochonk_engine_flags(NEMOCHONK_EXE)
     use_mmproj = mmproj if (mmproj is not None and not getattr(a, "no_vision", False)) else None
     args = nemochonk_platform_args(pc, gguf, ctx, kv, drafting, mmproj=use_mmproj, engine_flags=flags)
-    kept = keep_args([str(x) for x in old.get("args") or []], args, NEMOCHONK_KEPT_FLAGS)
+    old_args = [str(x) for x in old.get("args") or []]
+    kept = keep_args(old_args, args, NEMOCHONK_KEPT_FLAGS)
+    kept += keep_bool_args(old_args, args, NEMOCHONK_KEPT_BOOL_FLAGS)
+    if getattr(a, "allow_ssd", None) is not None:
+        put = set_nemochonk_allow_ssd(args, a.allow_ssd)
+        kept = [k for k in kept if k not in ("--allow-ssd", "--no-ssd")]
+        ok(f"SSD spill: {put}")
     if getattr(a, "vram_reserve_mib", None) is not None:
         put = set_vram_reserve(args, "nemochonk", a.vram_reserve_mib)
         kept = [k for k in kept if not k.startswith("--reserve-gb ")]
@@ -17199,6 +17228,7 @@ def main() -> int:
     ap.add_argument("--mmap-experts", choices=["auto", "on", "off"],
                     help="DeepSeek: the experts VRAM does not hold - read in place from the files (auto, the default), "
                          "or off: copied into RAM (with DS4_REQUIRE_ALL_RAM=1 all of them); kept in the config")
+    ap.add_argument("--allow-ssd", nargs="?", const="on", choices=["on", "off"], help="NemoChonk: allow spilling routed experts to SSD when VRAM + RAM cannot hold them (default: off, refuses to load instead of silent SSD streaming); kept in the config")
     ap.add_argument("--fast-prefill", choices=["on", "off"],
                     help="DeepSeek: fast prompt reading - long prompts read faster (the prompt skip as a per-layer "
                          "cone); answers can shift slightly, so it is off by default; kept in the config")
@@ -17398,6 +17428,14 @@ def main() -> int:
                 set_arg(cfg.setdefault("args", []), "--mmap-experts", a.mmap_experts)
                 pick.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
                 ok(f"{pick.name}: --mmap-experts {a.mmap_experts}")
+        if getattr(a, "allow_ssd", None) is not None:
+            cfg = read_json(pick)
+            if config_family(cfg) != "nemochonk":
+                warn("--allow-ssd is a NemoChonk setting: this config does not use it")
+            else:
+                put = set_nemochonk_allow_ssd(cfg.setdefault("args", []), a.allow_ssd)
+                pick.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
+                ok(f"{pick.name}: SSD spill {put}")
         if a.vram_reserve_mib is not None:   # (#1026: given on a start too - written into the config, which keeps it)
             cfg = read_json(pick)
             put = set_vram_reserve(cfg.setdefault("args", []), config_family(cfg), a.vram_reserve_mib,
