@@ -539,6 +539,14 @@ def engine_class(base, wait_gpu_release):
                         wait_gpu_release(p.pid)
                     self._stop_part()
                     self._fall(str(e), e.again)
+                except Exception:
+                    p = getattr(self, "proc", None)
+                    if p is not None and p.poll() is None:
+                        p.kill()
+                        p.wait(timeout=20)
+                        wait_gpu_release(p.pid)
+                    self._stop_part()
+                    raise
             base.__init__(self, *spawn)
 
         def _fall(self, why: str, again: bool = True):
@@ -772,6 +780,8 @@ def engine_class(base, wait_gpu_release):
             try:
                 base.__init__(self, exe, list(args), cwd, log, lenv)
             except RuntimeError as e:
+                if (getattr(self, "info", None) or {}).get("refused") or type(e).__name__ == "EngineRefused":
+                    raise
                 why = f"the {helper_label}'s helper stopped while loading" if self.part.poll() is not None else str(e)
                 raise Unavailable(f"{why} (logs: {log}, {part_log})") from None
             finally:

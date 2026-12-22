@@ -551,5 +551,87 @@ class TestMixedGpus(unittest.TestCase):
                             self.assertEqual(MG.config_of(custom)["exe"], "/custom/maya-nemochonk")
 
 
+    def test_strata_engine_raises_engine_refused_with_note(self):
+        import serve.server as SV
+
+        class FakeProc:
+            pid = 424242
+
+            def __init__(self):
+                self.stdout = iter(["INFO refused=ssd_offload\n",
+                                    "NOTE SSD offload blocked: 12 GB short, use --allow-ssd\n"])
+
+            def poll(self):
+                return 0
+
+            def kill(self):
+                pass
+
+            def wait(self, timeout=None):
+                return 0
+
+        real = SV.subprocess.Popen
+        try:
+            SV.subprocess.Popen = lambda *a, **kw: FakeProc()
+            with self.assertRaises(SV.EngineRefused) as cm:
+                SV.StrataEngine("/fake/maya-nemochonk", ["--model", "/m.gguf"])
+            self.assertIn("SSD offload blocked: 12 GB short, use --allow-ssd", str(cm.exception))
+        finally:
+            SV.subprocess.Popen = real
+            SV._SPAWNED[:] = [p for p in SV._SPAWNED if getattr(p, "pid", None) != 424242]
+
+    def test_mixed_engine_engine_refused_stops_helper_without_fallback(self):
+        from serve.server import EngineRefused
+        launched, terminated, calls = [], [], []
+
+        class FakeProc:
+            pid = 424243
+
+            def poll(self):
+                return None
+
+            def terminate(self):
+                terminated.append(self.pid)
+
+            def kill(self):
+                terminated.append(("kill", self.pid))
+
+            def wait(self, timeout=None):
+                return 0
+
+        def fake_popen(cmd, **kw):
+            launched.append(list(cmd))
+            return FakeProc()
+
+        class BaseRefusing(Base):
+            def __init__(self, exe, args, cwd=None, log=None, env=None):
+                calls.append((exe, list(args)))
+                self.spawn = (exe, list(args), cwd, log, env)
+                self.started = self.spawn
+                self.info = {"refused": "ssd_offload"}
+                raise EngineRefused("SSD offload blocked: use --allow-ssd")
+
+            def close(self):
+                pass
+
+        cls = MG.engine_class(BaseRefusing, lambda pid: None)
+        real = (MG.subprocess.Popen, MG.Path.is_file, MG._attach_kill_job)
+        try:
+            MG.subprocess.Popen = fake_popen
+            MG.Path.is_file = lambda self: True
+            MG._attach_kill_job = lambda p: True
+            with self.assertRaises(EngineRefused) as cm:
+                cls("/x/build-cuda/maya-nemochonk", ["--model", "/m.gguf"],
+                    mixed={"engine": "maya-nemochonk", "lead_backend": "cuda", "helper_backend": "hip",
+                           "layers": "auto", "exe": "/x/build-hip/maya-nemochonk", "gpu": 1,
+                           "mode": "helper", "experts": "auto"})
+            self.assertIn("SSD offload blocked", str(cm.exception))
+            self.assertEqual(len(launched), 1)          # helper started once
+            self.assertTrue(terminated)                 # helper was stopped cleanly
+            self.assertEqual(len(calls), 1)             # base.__init__ only once: no single-GPU fallback
+        finally:
+            MG.subprocess.Popen, MG.Path.is_file, MG._attach_kill_job = real
+
+
 if __name__ == "__main__":
     unittest.main()

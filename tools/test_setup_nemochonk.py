@@ -1265,5 +1265,110 @@ class WindowsMixedBuildsTests(unittest.TestCase):
                 self.assertEqual(m_mb.call_args.args[3], "maya-nemochonk")
 
 
+class NemoChonkAllowSsdTests(unittest.TestCase):
+    def test_keep_bool_args_and_set_nemochonk_allow_ssd(self):
+        new = ["--model", "/m.gguf"]
+        kept = maya.keep_bool_args(["--allow-ssd", "--cpu-threads", "4"], new, maya.NEMOCHONK_KEPT_BOOL_FLAGS)
+        self.assertEqual(kept, ["--allow-ssd"])
+        self.assertIn("--allow-ssd", new)
+        self.assertEqual(new.count("--allow-ssd"), 1)
+        # already in new: not duplicated
+        kept2 = maya.keep_bool_args(["--allow-ssd", "--no-ssd"], ["--allow-ssd"], maya.NEMOCHONK_KEPT_BOOL_FLAGS)
+        self.assertEqual(kept2, ["--allow-ssd", "--no-ssd"])
+        self.assertEqual(new.count("--allow-ssd"), 1)
+        # value-taking flags are not confused with boolean flags
+        self.assertEqual(maya.keep_bool_args(["--model", "--allow-ssd"], ["--model", "/x"], ("--allow-ssd",)),
+                         ["--allow-ssd"])
+
+        args = ["--model", "/m.gguf", "--allow-ssd", "--no-ssd"]
+        self.assertEqual(maya.set_nemochonk_allow_ssd(args, "on"), "on (--allow-ssd)")
+        self.assertIn("--allow-ssd", args)
+        self.assertNotIn("--no-ssd", args)
+        self.assertEqual(args.count("--allow-ssd"), 1)
+        self.assertEqual(maya.set_nemochonk_allow_ssd(args, "off"), "off (refuse SSD spill)")
+        self.assertNotIn("--allow-ssd", args)
+        self.assertNotIn("--no-ssd", args)
+
+    def test_write_config_nemochonk_preserves_allow_ssd(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            gguf = root / "m.gguf"
+            gguf.write_bytes(b"GGUF")
+            tok = root / "tok"
+            tok.mkdir()
+            cfg_path = root / f"{maya.Q.config_stem('nemochonk', 'maya-l')}.json"
+            old_cfg = {
+                "exe": str(root / "maya-nemochonk"),
+                "backend": "cuda",
+                "gpu": [0],
+                "args": ["--serve", "--model", str(gguf), "--allow-ssd", "--cpu-threads", "4"],
+                "installer": {"family": "nemochonk", "nemochonk_quant": "maya-l"},
+            }
+            cfg_path.write_text(json.dumps(old_cfg), encoding="utf-8")
+            a = SimpleNamespace(env=[], host=None, api_key=None, port=8080, no_vision=True,
+                                vram_reserve_mib=None, allow_ssd=None)
+            pc = {"backend": "cuda", "gpus": [{"index": 0, "vram_gb": 24.0, "arch": 86}]}
+            oks = []
+            with mock.patch.object(maya, "ROOT", root), \
+                 mock.patch.object(maya, "NEMOCHONK_EXE", root / "maya-nemochonk"), \
+                 mock.patch.object(maya, "nemochonk_engine_flags", return_value={"--model"}), \
+                 mock.patch.object(maya, "write_run_script", return_value=root / "run.sh"), \
+                 mock.patch.object(maya, "ok", side_effect=oks.append), \
+                 mock.patch.object(maya, "step", lambda *a: None), \
+                 mock.patch.object(maya, "say", lambda *a: None):
+                maya.write_config_nemochonk(a, pc, None, gguf, tok, 32768, "auto", "auto",
+                                            root, root, None, old_cfg, key="maya-l")
+                written = json.loads(cfg_path.read_text(encoding="utf-8"))
+                self.assertIn("--allow-ssd", written["args"])
+                self.assertEqual(written["args"].count("--allow-ssd"), 1)
+                # explicit --allow-ssd off strips the kept flag
+                cfg_path.write_text(json.dumps(written), encoding="utf-8")
+                a_off = SimpleNamespace(**{**vars(a), "allow_ssd": "off"})
+                maya.write_config_nemochonk(a_off, pc, None, gguf, tok, 32768, "auto", "auto",
+                                            root, root, None, written, key="maya-l")
+                written_off = json.loads(cfg_path.read_text(encoding="utf-8"))
+                self.assertNotIn("--allow-ssd", written_off["args"])
+                self.assertNotIn("--no-ssd", written_off["args"])
+                # explicit --allow-ssd on adds it
+                a_on = SimpleNamespace(**{**vars(a), "allow_ssd": "on"})
+                maya.write_config_nemochonk(a_on, pc, None, gguf, tok, 32768, "auto", "auto",
+                                            root, root, None, written_off, key="maya-l")
+                written_on = json.loads(cfg_path.read_text(encoding="utf-8"))
+                self.assertIn("--allow-ssd", written_on["args"])
+
+    def test_allow_ssd_cli_parsing(self):
+        import argparse
+
+        class StopParse(Exception):
+            pass
+
+        def parse_cli(argv):
+            captured = {}
+
+            def capture_parse(self, *a, **kw):
+                captured["parser"] = self
+                raise StopParse()
+
+            old_argv = sys.argv
+            try:
+                sys.argv = ["maya.py", *argv]
+                with mock.patch.object(maya.N, "alias_env", lambda *a, **kw: None), \
+                     mock.patch.object(maya, "stop_signals", lambda *a, **kw: None), \
+                     mock.patch.object(maya.argparse.ArgumentParser, "parse_args", capture_parse):
+                    with self.assertRaises(StopParse):
+                        maya.main()
+            finally:
+                sys.argv = old_argv
+            return argparse.ArgumentParser.parse_args(captured["parser"], argv)
+
+        self.assertEqual(parse_cli(["--allow-ssd"]).allow_ssd, "on")
+        self.assertEqual(parse_cli(["--allow-ssd", "on"]).allow_ssd, "on")
+        self.assertEqual(parse_cli(["--allow-ssd", "off"]).allow_ssd, "off")
+        bare = parse_cli(["--allow-ssd", "--no-start"])
+        self.assertEqual(bare.allow_ssd, "on")
+        self.assertTrue(bare.no_start)
+        self.assertIsNone(parse_cli([]).allow_ssd)
+
+
 if __name__ == "__main__":
     unittest.main()

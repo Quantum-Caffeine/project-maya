@@ -1356,6 +1356,10 @@ def gpu_oom_line(tail: str) -> str:
     return ""
 
 
+class EngineRefused(RuntimeError):
+    """The engine refused to load (e.g. NemoChonk refusing silent SSD spill) - a clean startup stop, no fallback."""
+
+
 class StrataEngine:
     """The resident engine: `strata --serve` reads `GEN <max_new> <ids>` lines and streams `T <id>` lines, then
     `DONE ...`.  Requests are serialized by the service's FIFO, so one pipe is enough.
@@ -1404,9 +1408,11 @@ class StrataEngine:
             self.info["version"] = json.loads((Path(exe).parent / "BUILD.json").read_text()).get("version")
         except (OSError, ValueError):
             self.info["version"] = None
+        last_note = None
         for line in self.proc.stdout:
             if line.startswith("NOTE "):
-                print("[maya] " + line[5:].strip(), flush=True)
+                last_note = line[5:].strip()
+                print("[maya] " + last_note, flush=True)
             if line.startswith("INFO "):
                 for kv in line.split()[1:]:
                     k, eq, v = kv.partition("=")
@@ -1429,7 +1435,12 @@ class StrataEngine:
             # its output closed: it is gone, even before the OS says so (as _pump) - alive() is False at once, not
             # only after the process is reaped (a busy CI runner saw it alive right after a failed restart)
             self.ended = True
-            raise RuntimeError("the engine exited before it was ready" + (f" (see {log})" if log else ""))
+            suffix = f" (see {log})" if log else ""
+            if self.info.get("refused"):
+                raise EngineRefused((last_note or f"the engine refused to load ({self.info['refused']})") + suffix)
+            if last_note:
+                raise RuntimeError(f"the engine exited before it was ready: {last_note}" + suffix)
+            raise RuntimeError("the engine exited before it was ready" + suffix)
         # (#1026) a start that came out short of its VRAM reserve (maya-ds4: INFO reserve_short=<MiB>) - the engine
         # measured what it allocates after its experts' plan and keeps that free from its next start on: started
         # once more now, so the first start after an update or a new setting never serves with the reserve used up
@@ -9381,21 +9392,35 @@ def main() -> int:
         if len(gpu_list(cfg)) > 1 and models.family(cfg) != "ik2":
             print(f"[maya] layer split across GPUs {gpu_list(cfg)} ({cfg.get('layer_split') or 'auto'})", flush=True)
         t0 = time.time()
-        mixed = mixed_gpus.config_of(cfg)   # (opt-in: an NVIDIA card beside the AMD GPU runs the first layers)
-        if mixed is not None:
-            engine = mixed_gpus.engine_class(StrataEngine, wait_gpu_release)(
-                cfg["exe"], engine_args(cfg), cwd=cfg.get("cwd"), log=cfg.get("log"), env=engine_env, mixed=mixed)
-        else:
-            # (Hy4-Flash under Windows, a card whose CUDA share is not measured yet for this PC and driver: the engine
-            #  says at this start how much less free VRAM its choices hold with - the setup and the Models page count
-            #  the figure from then on; the start itself is the same)
-            room_card = models.hy4_room_due(cfg)
-            eargs = engine_args(cfg) + (["--room-report"] if room_card else [])
-            engine = StrataEngine(cfg["exe"], eargs, cwd=cfg.get("cwd"), log=cfg.get("log"), env=engine_env)
-            if room_card:
-                exe_, args_, *rest = engine.spawn             # (a start again: as without the flag)
-                engine.spawn = (exe_, [x for x in args_ if x != "--room-report"], *rest)
-                models.hy4_room_measured(cfg, room_card, engine.info)
+        try:
+            mixed = mixed_gpus.config_of(cfg)   # (opt-in: an NVIDIA card beside the AMD GPU runs the first layers)
+            if mixed is not None:
+                engine = mixed_gpus.engine_class(StrataEngine, wait_gpu_release)(
+                    cfg["exe"], engine_args(cfg), cwd=cfg.get("cwd"), log=cfg.get("log"), env=engine_env, mixed=mixed)
+            else:
+                # (Hy4-Flash under Windows, a card whose CUDA share is not measured yet for this PC and driver: the engine
+                #  says at this start how much less free VRAM its choices hold with - the setup and the Models page count
+                #  the figure from then on; the start itself is the same)
+                room_card = models.hy4_room_due(cfg)
+                eargs = engine_args(cfg) + (["--room-report"] if room_card else [])
+                engine = StrataEngine(cfg["exe"], eargs, cwd=cfg.get("cwd"), log=cfg.get("log"), env=engine_env)
+                if room_card:
+                    exe_, args_, *rest = engine.spawn             # (a start again: as without the flag)
+                    engine.spawn = (exe_, [x for x in args_ if x != "--room-report"], *rest)
+                    models.hy4_room_measured(cfg, room_card, engine.info)
+        except EngineRefused as e:
+            if vision is not None:
+                try:
+                    vision.close()
+                except Exception:  # noqa: BLE001 - best-effort cleanup before exit
+                    pass
+            if hub is not None:
+                try:
+                    hub.close()
+                except Exception:  # noqa: BLE001 - best-effort cleanup before exit
+                    pass
+            print(f"[maya] startup stopped: {e}", flush=True)
+            return 1
         engine.load_s = round(time.time() - t0, 1)      # (the dashboard's estimate of a reload: this start's time)
         two_gpus = bool(getattr(engine, "mixed_on", False))   # (DeepSeek on both GPUs: serve/mixed_gpus.py)
         warn_tight_ram(engine.info.get("arena_mib"))
