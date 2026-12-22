@@ -78,7 +78,9 @@ const char * const USAGE =
     "  --layer-split auto|LIST  layer split across GPUs (counts per GPU, e.g. 5,5,5,5,4,4,4,4)\n"
     "  --reserve-gb F           VRAM kept free on each card\n"
     "  --expert-cache auto|N    MiB of VRAM for routed experts (default: auto; 0: offload all)\n"
-    "  --ram-gb N               GiB of pinned RAM for offloaded experts (default: auto; 0: SSD tier)\n"
+    "  --ram-gb N               GiB of pinned RAM for offloaded experts (default: auto; 0: SSD tier, requires --allow-ssd)\n"
+    "  --allow-ssd              allow spilling routed experts to SSD when VRAM + RAM cannot hold them (default: refuse; or MAYA_NC_ALLOW_SSD=1)\n"
+    "  --no-ssd                 refuse to load if any routed expert would spill to SSD (default; overrides MAYA_NC_ALLOW_SSD=1)\n"
     "  --rhelper NAME           attach to a cross-vendor CUDA/HIP remote helper over shared memory (Linux & Windows)\n"
     "  --rhelper-serve NAME     run as an experts-only CUDA/HIP remote helper serving SHM NAME (Linux & Windows)\n"
     "  --rhelper-mode M         remote helper expert placement: auto (default), cold, or hot\n"
@@ -136,6 +138,8 @@ struct args {
     double      reserve_gb = 0.0;
     int64_t     expert_cache_mib = -1;
     int64_t     ram_gb = -1;
+    bool        allow_ssd = false;
+    bool        allow_ssd_given = false;
     std::string rhelper;
     std::string rhelper_serve;
     std::string rhelper_mode = "auto";
@@ -349,6 +353,12 @@ std::string parse_args(int argc, char ** argv, args & a) {
         } else if (f == "--ram-gb") {
             if (!value(v) || !to_int(v, 0, 1 << 20, n)) { return "--ram-gb needs GiB >= 0"; }
             a.ram_gb = n;
+        } else if (f == "--allow-ssd") {
+            a.allow_ssd = true;
+            a.allow_ssd_given = true;
+        } else if (f == "--no-ssd") {
+            a.allow_ssd = false;
+            a.allow_ssd_given = true;
         } else if (f == "--rhelper") {
             if (!value(a.rhelper) || a.rhelper.empty()) { return "--rhelper needs a shared memory name"; }
         } else if (f == "--rhelper-serve") {
@@ -868,6 +878,8 @@ int run(int argc, char ** argv) {
             }
             c.rhelper_name = a.rhelper;
             c.rhelper_mode = a.rhelper_mode;
+            c.allow_ssd = a.allow_ssd;
+            c.allow_ssd_set = a.allow_ssd_given;
             be = nc::make_cuda_backend(*m, c);
 #endif
         }
@@ -875,6 +887,13 @@ int run(int argc, char ** argv) {
         say("maya-nemochonk: error: " + std::string(e.what()));
         std::fflush(nullptr);
         std::_Exit(1);
+    } catch (const nc::ssd_offload_refused & e) {
+        if (a.serve) {
+            std::cout << "INFO refused=ssd_offload\n"
+                      << "NOTE " << e.what() << "\n"
+                      << std::flush;
+        }
+        return fail(e.what(), 1);
     } catch (const std::exception & e) {
         return fail(e.what(), 1);
     }

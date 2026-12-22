@@ -33,6 +33,8 @@ struct cuda_backend_options {
     bool                repeatable       = false;  // deterministic mode across starts (fixed seeds, no BW probe/promotion)
     std::string         rhelper_name;              // shared memory name (Linux POSIX SHM / Windows Local\ mapping) for cross-vendor CUDA/HIP remote helper (lead)
     std::string         rhelper_mode     = "auto"; // "auto", "cold" (complementary), or "hot" (hottest experts)
+    bool                allow_ssd     = false; // allow spilling routed experts to SSD (default false: refuse instead of silent SSD streaming)
+    bool                allow_ssd_set = false; // true when caller explicitly set allow_ssd (overrides MAYA_NC_ALLOW_SSD env var)
 };
 
 std::unique_ptr<backend> make_cuda_backend(const model & m, const cuda_backend_options & opt);

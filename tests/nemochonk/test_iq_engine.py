@@ -402,7 +402,7 @@ def main() -> int:
                     ("resident", {}),
                     ("ram-copy", {"MAYA_NC_GPU_EXPERTS_VRAM": "25", "MAYA_NC_GPU_EXPERTS_RAM": "100", "MAYA_NC_CPU_MOE": "0"}),
                     ("ram-cpumoe", {"MAYA_NC_GPU_EXPERTS_VRAM": "25", "MAYA_NC_GPU_EXPERTS_RAM": "100", "MAYA_NC_CPU_MOE": "1"}),
-                    ("3tier-ssd", {"MAYA_NC_GPU_EXPERTS_VRAM": "25", "MAYA_NC_GPU_EXPERTS_RAM": "25", "MAYA_NC_CPU_MOE": "0", "MAYA_NC_EXP_PROMOTE": "1"}),
+                    ("3tier-ssd", {"MAYA_NC_GPU_EXPERTS_VRAM": "25", "MAYA_NC_GPU_EXPERTS_RAM": "25", "MAYA_NC_CPU_MOE": "0", "MAYA_NC_EXP_PROMOTE": "1", "MAYA_NC_ALLOW_SSD": "1"}),
                 ]
                 for mname, env_ov in modes:
                     got_s = dump_logits(a.engine, gguf, be, short_ids, d / f"{name}-{be}-{mname}-s.bin", env_ov, a.gpu)

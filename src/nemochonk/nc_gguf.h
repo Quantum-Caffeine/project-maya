@@ -33,6 +33,11 @@ struct unsafe_gpu_error : error {
     using error::error;
 };
 
+// Thrown when expert placement would spill routed experts to SSD while --allow-ssd is not enabled.
+struct ssd_offload_refused : error {
+    using error::error;
+};
+
 // GGUF metadata value types, numbered as in the file format.
 enum class gv : uint32_t {
     u8 = 0, i8 = 1, u16 = 2, i16 = 3, u32 = 4, i32 = 5, f32 = 6, boolean = 7,
