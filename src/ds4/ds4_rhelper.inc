@@ -17,6 +17,33 @@
     };
     static constexpr unsigned kRhMagic = 0x4d524831u;   // "MRH1"
     static constexpr size_t kRhJobs = 4096;
+#ifdef _WIN32
+    // (Windows' default 64 Hz timer tick makes sleep_for(20 us) sleep ~15.6 ms: a high-resolution waitable timer for
+    //  the helper's idle wait instead; <windows.h> is included by ds4_model.cu's _WIN32 path)
+    static void ds4_rh_win_sleep_us(uint32_t us) {
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+        struct TimerHolder {
+            HANDLE h = nullptr;
+            ~TimerHolder() {
+                if (h != nullptr) CloseHandle(h);
+            }
+        };
+        thread_local TimerHolder th;
+        if (th.h == nullptr)
+            th.h = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+        if (th.h != nullptr) {
+            LARGE_INTEGER due{};
+            due.QuadPart = -static_cast<LONGLONG>(us) * 10LL;
+            if (SetWaitableTimer(th.h, &due, 0, nullptr, nullptr, FALSE) != 0) {
+                (void) WaitForSingleObject(th.h, INFINITE);
+                return;
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+#endif
     bool rh_lead = false, rh_serve = false;
     // DS4_RHELPER_COLD=1 (the lead, with a helper that lists its VRAM experts - DS4_RHELPER_HOT=1 there): a lead whose
     // VRAM does not hold every expert leaves the helper the experts of the helper's VRAM that are NOT in its own - picks
@@ -945,10 +972,17 @@
         while (!rh_hdr->quit) {
             const unsigned long long h = rh_hdr->head;
             if (t == h) {
+#ifdef _WIN32
+                if (now_ms() - idle0 > 250.0) {
+                    if (rh_evn > 0) rh_ev_sum();
+                    ds4_rh_win_sleep_us(250u);
+                } else cpu_relax();
+#else
                 if (now_ms() - idle0 > 2.0) {
                     if (rh_evn > 0) rh_ev_sum();
                     std::this_thread::sleep_for(std::chrono::microseconds(20));
                 } else cpu_relax();
+#endif
                 continue;
             }
             std::atomic_thread_fence(std::memory_order_acquire);
