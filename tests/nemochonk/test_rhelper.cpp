@@ -6,6 +6,7 @@
 #include "nc_cpu_moe.h"
 
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -343,6 +344,16 @@ void test_cold_zero_remote_hit_and_private_2numa_recompute() {
     }
     check(max_diff <= 1e-5f, "2-NUMA-part private failover recompute matches single-socket reference with zero race");
 }
+
+#if defined(_WIN32)
+void test_windows_high_res_idle_sleep() {
+    const auto t0 = std::chrono::steady_clock::now();
+    nc::nc_rh_idle_sleep_us(500u);
+    const auto elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now() - t0).count();
+    check(elapsed_us < 10000, "nc_rh_idle_sleep_us(500) completes in <10 ms on Windows");
+}
+#endif
 
 void test_shm_hardening() {
     const std::string base = "/maya-nc-test-rh-" + std::to_string(test_pid());
@@ -1262,6 +1273,9 @@ int main() {
     test_pack_channel_wrap_and_stale_private_flag();
     test_rejected_pass_not_overtaken_by_later_ack_and_lead_validation();
     test_profile_snapshot_and_helper_allocation();
+#if defined(_WIN32)
+    test_windows_high_res_idle_sleep();
+#endif
     test_shm_hardening();
     test_backend_source_invariants();
 
