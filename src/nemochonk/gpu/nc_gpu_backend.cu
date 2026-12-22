@@ -25180,7 +25180,6 @@ class cuda_backend final : public backend {
                                        (size_t) DevCtx::kStageMaxBatches * 32u * sizeof(int32_t)) != cudaSuccess) {
                             (void) cudaGetLastError();
                             d.stage_meta_all_d = nullptr;
-                            ok = false;
                         } else {
                             allocs_.emplace_back((int) di_idx, reinterpret_cast<uint8_t *>(d.stage_meta_all_d));
                         }
@@ -25576,7 +25575,7 @@ class cuda_backend final : public backend {
                                     static const bool no_moe_up_k64_p = (env_flag("MAYA_NC_NO_MOE_UP_K64") == 1);
                                     static const bool no_moe_64x64_p = (env_flag("MAYA_NC_NO_MOE_64X64") == 1);
                                     const bool both_mxfp4_p = (pl->ffn_up_exps.type == T_MXFP4 && pl->ffn_down_exps.type == T_MXFP4);
-                                    const bool hip_128x64_p = both_mxfp4_p && !no_moe_64x64_p &&
+                                    const bool hip_128x64_p = both_mxfp4_p && !no_moe_64x64_p && d.ws.x16 != nullptr &&
                                                               (L_ % 64) == 0 && (Fx_ % 64) == 0 && Fx_ >= 128 && L_ >= 128;
                                     const bool hip_up_k64_p = (!no_moe_up_k64_p && (L_ % 64) == 0 && (Fx_ % 32) == 0 && d.ws.x16 != nullptr);
                                     if (hip_128x64_p || hip_up_k64_p) {
@@ -32696,11 +32695,11 @@ class cuda_backend final : public backend {
                T >= 128 && (L_ % 64) == 0 && (Fx_ % 32) == 0 && w.x16 != nullptr;
     }
 
-    bool stage_hip_cm_128x64(const LayerGpu & l, int T) const {
+    bool stage_hip_cm_128x64(const LayerGpu & l, const Workspace & w, int T) const {
         static const bool no_moe_64x64 = (env_flag("MAYA_NC_NO_MOE_64X64") == 1);
         const bool both_mxfp4 = (l.ffn_up_exps.type == T_MXFP4 && l.ffn_down_exps.type == T_MXFP4);
-        return both_mxfp4 && !no_moe_64x64 && T >= 512 &&
-               (L_ % 64) == 0 && (Fx_ % 64) == 0 && Fx_ >= 128 && L_ >= 128;
+        return both_mxfp4 && !no_moe_64x64 && w.has_wmma && moe_wmma_enabled_ && w.x16 != nullptr &&
+               T >= 512 && (L_ % 64) == 0 && (Fx_ % 64) == 0 && Fx_ >= 128 && L_ >= 128;
     }
 #endif
 
@@ -32712,7 +32711,7 @@ class cuda_backend final : public backend {
         constexpr int kNuniqPos = 2 * DevCtx::kStageBatch + 1;
 #if defined(MAYA_USE_HIP)
         const bool hip_cm_up_k64 = stage_hip_cm_up_k64(w, T);
-        const bool hip_cm_128x64 = stage_hip_cm_128x64(l, T);
+        const bool hip_cm_128x64 = stage_hip_cm_128x64(l, w, T);
         short * exp_up_bf16 = reinterpret_cast<short *>(w.exp_up);
         if (l.ffn_up_exps.type == T_MXFP4) {
             if (hip_cm_128x64) {
@@ -32945,10 +32944,7 @@ class cuda_backend final : public backend {
             (l.ffn_up_exps.type == T_MXFP4 || iq_gpu_wmma_supported(l.ffn_up_exps.type)) &&
             (l.ffn_down_exps.type == T_MXFP4 || iq_gpu_wmma_supported(l.ffn_down_exps.type))) {
             short * exp_up_bf16 = reinterpret_cast<short *>(w.exp_up);
-            static const bool no_moe_64x64 = (env_flag("MAYA_NC_NO_MOE_64X64") == 1);
-            const bool both_mxfp4 = (l.ffn_up_exps.type == T_MXFP4 && l.ffn_down_exps.type == T_MXFP4);
-            const bool use_128x64 = both_mxfp4 && !no_moe_64x64 && T >= 512 &&
-                                    (L_ % 64) == 0 && (Fx_ % 64) == 0 && Fx_ >= 128 && L_ >= 128;
+            const bool use_128x64 = stage_hip_cm_128x64(l, w, T);
             if (l.ffn_up_exps.type == T_MXFP4) {
                 if (use_128x64) {
                     moe_mxfp4_grouped_wmma_128x64_k64_kernel<true><<<dim3((unsigned) grid_for((int) Fx_, 128), (unsigned) n_gpu_u, 1u), 256, 0, st>>>(
@@ -33360,9 +33356,6 @@ class cuda_backend final : public backend {
                 NCCK(cudaEventSynchronize(devs_[(size_t) rh_cpu_h2d_di_].ev_h2d_done));
                 rh_cpu_h2d_pending_ = false;
             }
-            if (d.ev_moe_start && (n_gpu_u > 0 || n_stage_u > 0) && n_cpu_u > 0) {
-                NCCK(cudaEventRecord(d.ev_moe_start, st));
-            }
             if (n_gpu_u > 0 || n_stage_u > 0) {
                 if (n_gpu_u > 0) {
                     NCCK(cudaMemcpyAsync(w.moe_uniq_eids, h_vram_uniq_, (size_t) n_gpu_u * sizeof(int32_t),
@@ -33385,8 +33378,8 @@ class cuda_backend final : public backend {
             }
 #if defined(MAYA_USE_HIP)
             const bool hip_cm_up_k64 = stage_hip_cm_up_k64(w, T);
-            const bool hip_cm_128x64 = stage_hip_cm_128x64(l, T);
-            if (hip_cm_128x64 || hip_cm_up_k64) {
+            const bool hip_cm_128x64 = stage_hip_cm_128x64(l, w, T);
+            if ((n_gpu_u > 0 || n_stage_u > 0) && (hip_cm_128x64 || hip_cm_up_k64)) {
                 prep_x_bf16_kernel<<<T, 256, 0, st>>>(w.latent, (int) L_, reinterpret_cast<uint16_t *>(w.x16), (int) L_);
                 w.x16_is_bf16  = false;
                 w.x16_bf16_src = nullptr;
@@ -34681,7 +34674,7 @@ class cuda_backend final : public backend {
             const bool hip_cm_up_k64 = (!no_moe_up_k64_cm && w.has_wmma && moe_wmma_enabled_ &&
                                         T >= 128 && (L_ % 64) == 0 && (Fx_ % 32) == 0 && w.x16 != nullptr &&
                                         (n_gpu_u > 0 || n_stage_u > 0));
-            const bool hip_cm_128x64 = stage_hip_cm_128x64(l, T) && (n_gpu_u > 0 || n_stage_u > 0);
+            const bool hip_cm_128x64 = stage_hip_cm_128x64(l, w, T) && (n_gpu_u > 0 || n_stage_u > 0);
             if (hip_cm_128x64 || hip_cm_up_k64) {
                 prep_x_bf16_kernel<<<T, 256, 0, st>>>(w.latent, (int) L_, reinterpret_cast<uint16_t *>(w.x16), (int) L_);
                 w.x16_is_bf16  = false;
@@ -34753,7 +34746,12 @@ class cuda_backend final : public backend {
                     (l.ffn_down_exps.type == T_MXFP4 || iq_gpu_wmma_supported(l.ffn_down_exps.type))) {
                     short * exp_up_bf16 = reinterpret_cast<short *>(w.exp_up);
                     if (l.ffn_up_exps.type == T_MXFP4) {
-                        if (hip_cm_up_k64) {
+                        if (hip_cm_128x64) {
+                            moe_mxfp4_grouped_wmma_128x64_k64_kernel<true><<<dim3((unsigned) grid_for((int) Fx_, 128), (unsigned) n_gpu_u, 1u), 256, 0, st>>>(
+                                l.ffn_up_exps.d, l.up_table_d, l.ffn_up_exps.expert_stride, (int) L_, (int) Fx_, (int) k_,
+                                w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq, nullptr,
+                                reinterpret_cast<const short *>(w.x16), exp_up_bf16, nullptr);
+                        } else if (hip_cm_up_k64) {
                             moe_up_mxfp4_grouped_wmma_64x32_k64_kernel<<<dim3((unsigned) grid_for((int) Fx_, 64), (unsigned) n_gpu_u, 1u), 256, 0, st>>>(
                                 l.ffn_up_exps.d, l.up_table_d, l.ffn_up_exps.expert_stride, (int) L_, (int) Fx_, (int) k_,
                                 w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq,
@@ -34772,7 +34770,12 @@ class cuda_backend final : public backend {
                             w.latent, hip_cm_up_k64 ? reinterpret_cast<const short *>(w.x16) : nullptr, exp_up_bf16, st);
                     }
                     if (l.ffn_down_exps.type == T_MXFP4) {
-                        if (T >= 128 && (Fx_ % 64) == 0) {
+                        if (hip_cm_128x64) {
+                            moe_mxfp4_grouped_wmma_128x64_k64_kernel<false><<<dim3((unsigned) grid_for((int) L_, 128), (unsigned) n_gpu_u, 1u), 256, 0, st>>>(
+                                l.ffn_down_exps.d, l.dn_table_d, l.ffn_down_exps.expert_stride, (int) Fx_, (int) L_, (int) k_,
+                                w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq,
+                                w.router_wts, exp_up_bf16, nullptr, w.buf_a);
+                        } else if (T >= 128 && (Fx_ % 64) == 0) {
                             moe_down_slot_mxfp4_grouped_wmma_64x32_k64_kernel<<<dim3((unsigned) grid_for((int) L_, 64), (unsigned) n_gpu_u, 1u), 256, 0, st>>>(
                                 l.ffn_down_exps.d, l.dn_table_d, l.ffn_down_exps.expert_stride, (int) Fx_, (int) L_,
                                 w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq, w.router_wts, exp_up_bf16, w.buf_a);
@@ -37168,7 +37171,8 @@ class cuda_backend final : public backend {
             if (want_logits) {
 #if defined(MAYA_USE_HIP)
                 bool hip_fused_done = false;
-                if (want_top && !want_full_logits && best_out && p_top_out && bf16_gemv_mode_ > 0 && !w.integrated) {
+                if (want_top && !want_full_logits && best_out && p_top_out && bf16_gemv_mode_ > 0 && !w.integrated &&
+                    vocab_override <= 0) {
                     if (mtp_output_.type == T_BF16 && E_ <= 4096 && (E_ & 7) == 0) {
                         const uint16_t * wb = reinterpret_cast<const uint16_t *>(mtp_output_.d);
                         if (bf16_gemv_mode_ == 2) {
@@ -37229,6 +37233,7 @@ class cuda_backend final : public backend {
                                         ? (dv_lim2 & ~7) : nv;
                 const int eff_parts2 = std::min(256, std::max(1, (eff_nv2 + 255) / 256));
                 if (want_top && !want_full_logits && best_out && p_top_out && !w.integrated &&
+                    vocab_override <= 0 &&
                     mtp_output_.type == T_BF16 && E_ <= 4096 && (E_ & 7) == 0) {
                     const uint16_t * wb = reinterpret_cast<const uint16_t *>(mtp_output_.d);
                     gemv_bf16_output_fused_cuda_kernel<true><<<eff_parts2, 256, 0, st0>>>(
@@ -37250,6 +37255,7 @@ class cuda_backend final : public backend {
                     *best_out  = bid;
                     *p_top_out = pt;
                 } else if (want_top && !want_full_logits && best_out && p_top_out && !w.integrated &&
+                    vocab_override <= 0 &&
                     mtp_output_.type == T_Q8_0 && mtp_output_.q8_q != nullptr &&
                     E_ <= 4096 && (E_ & 31) == 0) {
                     const int qparts = std::min(eff_parts2, std::max(1, w.n_sm * 4));
