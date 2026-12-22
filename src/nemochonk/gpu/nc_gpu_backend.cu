@@ -41244,6 +41244,92 @@ int run_cuda_rhelper_serve(const model & m, const cuda_backend_options & opt, co
         return nullptr;
     };
 
+    std::vector<std::unique_ptr<tiers::DirectFile>> h_m_files, h_mtp_files;
+    {
+        const bool want_dio = (env_flag("MAYA_NC_DIRECT_IO") != 0);
+        h_m_files.resize(m.file().n_parts());
+        for (size_t p = 0; p < m.file().n_parts(); ++p) {
+            h_m_files[p] = std::make_unique<tiers::DirectFile>();
+            (void) h_m_files[p]->open(m.file().part_path(p), m.file().part_size(p), want_dio);
+        }
+        if (m.mtp_file() != nullptr) {
+            h_mtp_files.resize(m.mtp_file()->n_parts());
+            for (size_t p = 0; p < m.mtp_file()->n_parts(); ++p) {
+                h_mtp_files[p] = std::make_unique<tiers::DirectFile>();
+                (void) h_mtp_files[p]->open(m.mtp_file()->part_path(p), m.mtp_file()->part_size(p), want_dio);
+            }
+        }
+    }
+    auto helper_df_for = [&](const gguf_tensor & t) -> tiers::DirectFile * {
+        if (!t.data) { return nullptr; }
+        auto match = [&](const gguf_model_file * gf,
+                         const std::vector<std::unique_ptr<tiers::DirectFile>> & files) -> tiers::DirectFile * {
+            if (!gf || t.part >= files.size() || t.part >= gf->mapped_part_count()) { return nullptr; }
+            const uint8_t * base = gf->part_data(t.part);
+            const uint64_t  sz   = gf->part_size(t.part);
+            if (!base || t.file_offset > sz || t.nbytes > sz - t.file_offset) { return nullptr; }
+            if (base + t.file_offset != t.data) { return nullptr; }
+            tiers::DirectFile * df = files[t.part].get();
+            return (df && df->is_open() && df->is_direct()) ? df : nullptr;
+        };
+        if (tiers::DirectFile * df = match(&m.file(), h_m_files)) { return df; }
+        if (tiers::DirectFile * df = match(m.mtp_file(), h_mtp_files)) { return df; }
+        return nullptr;
+    };
+    const bool allow_drop = reg_host_ptrs.empty();
+    size_t max_pair_bytes = 0;
+    for (uint32_t lil = 0; lil < total_layers; ++lil) {
+        if (!hlayers[lil].is_moe) { continue; }
+        max_pair_bytes = std::max(max_pair_bytes,
+                                  (size_t) hlayers[lil].up_m.expert_stride +
+                                  (size_t) hlayers[lil].dn_m.expert_stride);
+    }
+
+    struct HelperLoadStage {
+        uint8_t * pinned = nullptr;
+        std::vector<uint8_t> fallback;
+        uint8_t * ptr = nullptr;
+        size_t cap = 0;
+        ~HelperLoadStage() { release(); }
+        void release() {
+            if (pinned) {
+                (void) cudaFreeHost(pinned);
+                pinned = nullptr;
+            }
+            fallback = std::vector<uint8_t>();
+            ptr = nullptr;
+            cap = 0;
+        }
+        void ensure(size_t want) {
+            if (want == 0u) { return; }
+            if (pinned && cap >= want) { ptr = pinned; return; }
+            if (pinned) {
+                (void) cudaFreeHost(pinned);
+                pinned = nullptr;
+                ptr = nullptr;
+                cap = 0;
+            }
+            void * p = nullptr;
+            if (cudaHostAlloc(&p, want, cudaHostAllocPortable) == cudaSuccess && p != nullptr) {
+                pinned = static_cast<uint8_t *>(p);
+                ptr = pinned;
+                cap = want;
+                return;
+            }
+            (void) cudaGetLastError();
+            fallback.resize(want);
+            ptr = fallback.data();
+            cap = fallback.size();
+        }
+    };
+    HelperLoadStage load_stage;
+    {
+        const size_t kMaxChunk = 16u;
+        if (max_pair_bytes > 0u && max_pair_bytes <= (std::numeric_limits<size_t>::max() / kMaxChunk)) {
+            load_stage.ensure(max_pair_bytes * kMaxChunk);
+        }
+    }
+
     uint64_t uploaded_bytes = 0;
     uint64_t trunk_vram_bytes = 0;
     uint64_t mtp_vram_bytes = 0;
@@ -41274,18 +41360,49 @@ int run_cuda_rhelper_serve(const model & m, const cuda_backend_options & opt, co
             gpu_allocs.push_back(dn_vram_d);
             hl.up_vram_d = up_vram_d;
             hl.dn_vram_d = dn_vram_d;
-            for (uint32_t j = 0; j < n_take; ++j) {
-                const uint32_t e = elig_order[il][j];
-                NCCK(cudaMemcpy(up_vram_d + (size_t) j * up_s, lt.ffn_up_exps->data + (size_t) e * up_s,
-                                up_s, cudaMemcpyHostToDevice));
-                NCCK(cudaMemcpy(dn_vram_d + (size_t) j * dn_s, lt.ffn_down_exps->data + (size_t) e * dn_s,
-                                dn_s, cudaMemcpyHostToDevice));
-                up_ptrs[e] = up_vram_d + (size_t) j * up_s;
-                dn_ptrs[e] = dn_vram_d + (size_t) j * dn_s;
-                hl.vram_slot_of[e] = (int32_t) j;
-                rh.helper_mask[base + e] = 1u;
-                hl.has_vram_mask[e] = 1u;
-                hl.has_dec_mask[e]  = 1u;
+            const size_t pair_s = up_s + dn_s;
+            const uint32_t chunk_max = (pair_s > 0u && load_stage.cap >= pair_s)
+                                           ? (uint32_t) std::min<size_t>(16u, load_stage.cap / pair_s)
+                                           : 1u;
+            const uint32_t step = std::max<uint32_t>(1u, chunk_max);
+            tiers::DirectFile * up_df = helper_df_for(*lt.ffn_up_exps);
+            tiers::DirectFile * dn_df = helper_df_for(*lt.ffn_down_exps);
+            for (uint32_t j0 = 0; j0 < n_take; j0 += step) {
+                const uint32_t bn = std::min<uint32_t>(step, n_take - j0);
+                const size_t need = (size_t) bn * pair_s;
+                load_stage.ensure(need);
+                std::vector<tiers::SsdCopyJob> jobs;
+                jobs.reserve((size_t) bn * 2u);
+                for (uint32_t k = 0; k < bn; ++k) {
+                    const uint32_t e = elig_order[il][j0 + k];
+                    jobs.push_back({load_stage.ptr + (size_t) k * up_s,
+                                    lt.ffn_up_exps->data + (size_t) e * up_s,
+                                    up_df,
+                                    lt.ffn_up_exps->file_offset + (uint64_t) e * up_s,
+                                    up_s});
+                    jobs.push_back({load_stage.ptr + (size_t) bn * up_s + (size_t) k * dn_s,
+                                    lt.ffn_down_exps->data + (size_t) e * dn_s,
+                                    dn_df,
+                                    lt.ffn_down_exps->file_offset + (uint64_t) e * dn_s,
+                                    dn_s});
+                }
+                tiers::run_ssd_jobs(jobs, allow_drop);
+                NCCK(cudaMemcpyAsync(up_vram_d + (size_t) j0 * up_s, load_stage.ptr,
+                                     (size_t) bn * up_s, cudaMemcpyHostToDevice, st));
+                NCCK(cudaMemcpyAsync(dn_vram_d + (size_t) j0 * dn_s,
+                                     load_stage.ptr + (size_t) bn * up_s,
+                                     (size_t) bn * dn_s, cudaMemcpyHostToDevice, st));
+                NCCK(cudaStreamSynchronize(st));
+                for (uint32_t k = 0; k < bn; ++k) {
+                    const uint32_t j = j0 + k;
+                    const uint32_t e = elig_order[il][j];
+                    up_ptrs[e] = up_vram_d + (size_t) j * up_s;
+                    dn_ptrs[e] = dn_vram_d + (size_t) j * dn_s;
+                    hl.vram_slot_of[e] = (int32_t) j;
+                    rh.helper_mask[base + e] = 1u;
+                    hl.has_vram_mask[e] = 1u;
+                    hl.has_dec_mask[e]  = 1u;
+                }
             }
             const size_t tbytes = (size_t) n_exp * sizeof(const uint8_t *);
             NCCK(cudaMalloc(reinterpret_cast<void **>(&hl.up_table_d), tbytes));
@@ -41306,6 +41423,14 @@ int run_cuda_rhelper_serve(const model & m, const cuda_backend_options & opt, co
                 mtp_vram_bytes += layer_vb;
             }
             total_held += n_take;
+        }
+        if (allow_drop) {
+            if (lt.ffn_up_exps && lt.ffn_up_exps->data && lt.ffn_up_exps->nbytes > 0) {
+                tiers::drop_clean_pages(lt.ffn_up_exps->data, lt.ffn_up_exps->nbytes);
+            }
+            if (lt.ffn_down_exps && lt.ffn_down_exps->data && lt.ffn_down_exps->nbytes > 0) {
+                tiers::drop_clean_pages(lt.ffn_down_exps->data, lt.ffn_down_exps->nbytes);
+            }
         }
         if (helper_pcie_pct > 0 && elig_cnt[il] > n_take) {
             std::vector<const uint8_t *> up_dec = up_ptrs;
@@ -41346,6 +41471,7 @@ int run_cuda_rhelper_serve(const model & m, const cuda_backend_options & opt, co
             }
         }
     }
+    load_stage.release();
     // Prefault PCIe-ZC expert pages into RAM page cache in parallel so token #1 hits full PCIe bandwidth.
     if (!prefault_ranges.empty()) {
         const size_t nt = std::min<size_t>(8u, std::max<size_t>(1u, (size_t) nc::physical_core_count()));
@@ -41500,6 +41626,32 @@ int run_cuda_rhelper_serve(const model & m, const cuda_backend_options & opt, co
     std::vector<int32_t> local_ids;
     std::vector<int32_t> local_swaps;
     auto last_active = std::chrono::steady_clock::now();
+    int64_t idle_spin_us = 2000;
+#if defined(_WIN32)
+    idle_spin_us = 250000;
+#endif
+    auto apply_idle_spin_env = [&](const char * e) {
+        if (!e || !*e) { return; }
+        char * end = nullptr;
+        const long long v = std::strtoll(e, &end, 10);
+        if (end != e && *end == '\0') {
+            const long long clamped = (v < 0LL) ? 0LL : ((v > 10000LL) ? 10000LL : v);
+            idle_spin_us = (int64_t) clamped * 1000LL;
+        }
+    };
+#if defined(_WIN32)
+    {
+        char idle_env_buf[64] = {};
+        const DWORD idle_env_n = GetEnvironmentVariableA("MAYA_NC_RH_IDLE_SPIN_MS",
+                                                         idle_env_buf,
+                                                         (DWORD) sizeof(idle_env_buf));
+        if (idle_env_n > 0u && idle_env_n < (DWORD) sizeof(idle_env_buf)) {
+            apply_idle_spin_env(idle_env_buf);
+        }
+    }
+#else
+    apply_idle_spin_env(std::getenv("MAYA_NC_RH_IDLE_SPIN_MS"));
+#endif
     auto shutdown_cleanly = [&]() -> int {
         cudaError_t sync_err = cudaSuccess;
         if (st) { sync_err = cudaStreamSynchronize(st); }
@@ -41568,6 +41720,7 @@ int run_cuda_rhelper_serve(const model & m, const cuda_backend_options & opt, co
                 last_gpu_seq, final_done, final_quit, final_dead, stream_done, stream_err);
             if (ps == NC_RH_PRIOR_READY) {
                 last_gpu_seq = 0ull;
+                last_active = std::chrono::steady_clock::now();
                 return !check_host_stop(out_rc);
             }
             if (ps == NC_RH_PRIOR_QUIT) {
@@ -41593,10 +41746,18 @@ int run_cuda_rhelper_serve(const model & m, const cuda_backend_options & opt, co
                 return stop_rc;
             }
             if ((++wspins & 1023u) == 0u) {
-                const auto idle_us = std::chrono::duration_cast<std::chrono::microseconds>(
-                    std::chrono::steady_clock::now() - last_active).count();
-                if (idle_us >= 2000) {
-                    std::this_thread::sleep_for(std::chrono::microseconds(25));
+                if (last_gpu_seq > rh.hdr->done_seq.load(std::memory_order_acquire)) {
+                    last_active = std::chrono::steady_clock::now();
+                } else {
+                    const auto idle_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                        std::chrono::steady_clock::now() - last_active).count();
+                    if (idle_us >= idle_spin_us) {
+#if defined(_WIN32)
+                        nc_rh_idle_sleep_us(250u);
+#else
+                        nc_rh_idle_sleep_us(25u);
+#endif
+                    }
                 }
             } else {
                 nc_rh_cpu_relax();
@@ -41753,6 +41914,18 @@ int run_cuda_rhelper_serve(const model & m, const cuda_backend_options & opt, co
             std::vector<uint8_t> dirty_l(total_layers, 0u);
             bool prom_ev_busy[2] = {false, false};
             int  prom_buf = 0;
+            struct PromSwap {
+                uint32_t  lil;
+                uint32_t  in_e;
+                uint32_t  out_e;
+                int32_t   vslot;
+                uint8_t * dst_up;
+                uint8_t * dst_dn;
+                size_t    up_s;
+                size_t    dn_s;
+            };
+            std::vector<PromSwap> prom_swaps;
+            prom_swaps.reserve((size_t) T);
             for (int32_t s = 0; s < T; ++s) {
                 const uint32_t lil   = (uint32_t) local_swaps[(size_t) s * 3u + 0u];
                 const uint32_t in_e  = (uint32_t) local_swaps[(size_t) s * 3u + 1u];
@@ -41761,28 +41934,10 @@ int run_cuda_rhelper_serve(const model & m, const cuda_backend_options & opt, co
                 if (!hl.is_moe || !hl.up_vram_d || !hl.dn_vram_d) { continue; }
                 const int32_t vslot = hl.vram_slot_of[out_e];
                 if (vslot < 0 || hl.vram_slot_of[in_e] >= 0) { continue; }
-                const layer_tensors & lt = m.layers[lil];
                 const size_t up_s = (size_t) hl.up_m.expert_stride;
                 const size_t dn_s = (size_t) hl.dn_m.expert_stride;
                 uint8_t * dst_up = hl.up_vram_d + (size_t) vslot * up_s;
                 uint8_t * dst_dn = hl.dn_vram_d + (size_t) vslot * dn_s;
-                if (prom_stage_cap >= up_s + dn_s) {
-                    const int b = prom_buf;
-                    prom_buf ^= 1;
-                    if (prom_ev_busy[b]) {
-                        NCCK(cudaEventSynchronize(prom_ev[b]));
-                        prom_ev_busy[b] = false;
-                    }
-                    std::memcpy(prom_stage[b],        lt.ffn_up_exps->data + (size_t) in_e * up_s, up_s);
-                    std::memcpy(prom_stage[b] + up_s, lt.ffn_down_exps->data + (size_t) in_e * dn_s, dn_s);
-                    NCCK(cudaMemcpyAsync(dst_up, prom_stage[b],        up_s, cudaMemcpyHostToDevice, st));
-                    NCCK(cudaMemcpyAsync(dst_dn, prom_stage[b] + up_s, dn_s, cudaMemcpyHostToDevice, st));
-                    NCCK(cudaEventRecord(prom_ev[b], st));
-                    prom_ev_busy[b] = true;
-                } else {
-                    NCCK(cudaMemcpyAsync(dst_up, lt.ffn_up_exps->data + (size_t) in_e * up_s, up_s, cudaMemcpyHostToDevice, st));
-                    NCCK(cudaMemcpyAsync(dst_dn, lt.ffn_down_exps->data + (size_t) in_e * dn_s, dn_s, cudaMemcpyHostToDevice, st));
-                }
                 hl.vram_slot_of[out_e]  = -1;
                 hl.vram_slot_of[in_e]   = vslot;
                 hl.up_ptrs_h[out_e]     = nullptr;
@@ -41800,6 +41955,65 @@ int run_cuda_rhelper_serve(const model & m, const cuda_backend_options & opt, co
                 hl.has_dec_mask[out_e]  = 0u;
                 hl.has_dec_mask[in_e]   = 1u;
                 dirty_l[lil]            = 1u;
+                prom_swaps.push_back({lil, in_e, out_e, vslot, dst_up, dst_dn, up_s, dn_s});
+            }
+            std::vector<uint8_t> prom_chunk;
+            for (size_t c0 = 0; c0 < prom_swaps.size(); c0 += 16u) {
+                const size_t c1 = std::min(prom_swaps.size(), c0 + 16u);
+                size_t chunk_bytes = 0;
+                for (size_t i = c0; i < c1; ++i) {
+                    chunk_bytes += prom_swaps[i].up_s + prom_swaps[i].dn_s;
+                }
+                prom_chunk.resize(chunk_bytes);
+                std::vector<tiers::SsdCopyJob> jobs;
+                jobs.reserve((c1 - c0) * 2u);
+                size_t off = 0;
+                for (size_t i = c0; i < c1; ++i) {
+                    const PromSwap & sw = prom_swaps[i];
+                    const layer_tensors & lt = m.layers[sw.lil];
+                    jobs.push_back({prom_chunk.data() + off,
+                                    lt.ffn_up_exps->data + (size_t) sw.in_e * sw.up_s,
+                                    helper_df_for(*lt.ffn_up_exps),
+                                    lt.ffn_up_exps->file_offset + (uint64_t) sw.in_e * sw.up_s,
+                                    sw.up_s});
+                    jobs.push_back({prom_chunk.data() + off + sw.up_s,
+                                    lt.ffn_down_exps->data + (size_t) sw.in_e * sw.dn_s,
+                                    helper_df_for(*lt.ffn_down_exps),
+                                    lt.ffn_down_exps->file_offset + (uint64_t) sw.in_e * sw.dn_s,
+                                    sw.dn_s});
+                    off += sw.up_s + sw.dn_s;
+                }
+                tiers::run_ssd_jobs(jobs, allow_drop);
+                off = 0;
+                bool chunk_buf_in_flight = false;
+                for (size_t i = c0; i < c1; ++i) {
+                    const PromSwap & sw = prom_swaps[i];
+                    const size_t pair_s = sw.up_s + sw.dn_s;
+                    uint8_t * src_up = prom_chunk.data() + off;
+                    uint8_t * src_dn = src_up + sw.up_s;
+                    if (prom_stage_cap >= pair_s) {
+                        const int b = prom_buf;
+                        prom_buf ^= 1;
+                        if (prom_ev_busy[b]) {
+                            NCCK(cudaEventSynchronize(prom_ev[b]));
+                            prom_ev_busy[b] = false;
+                        }
+                        std::memcpy(prom_stage[b], src_up, sw.up_s);
+                        std::memcpy(prom_stage[b] + sw.up_s, src_dn, sw.dn_s);
+                        NCCK(cudaMemcpyAsync(sw.dst_up, prom_stage[b], sw.up_s, cudaMemcpyHostToDevice, st));
+                        NCCK(cudaMemcpyAsync(sw.dst_dn, prom_stage[b] + sw.up_s, sw.dn_s, cudaMemcpyHostToDevice, st));
+                        NCCK(cudaEventRecord(prom_ev[b], st));
+                        prom_ev_busy[b] = true;
+                    } else {
+                        NCCK(cudaMemcpyAsync(sw.dst_up, src_up, sw.up_s, cudaMemcpyHostToDevice, st));
+                        NCCK(cudaMemcpyAsync(sw.dst_dn, src_dn, sw.dn_s, cudaMemcpyHostToDevice, st));
+                        chunk_buf_in_flight = true;
+                    }
+                    off += pair_s;
+                }
+                if (chunk_buf_in_flight) {
+                    NCCK(cudaStreamSynchronize(st));
+                }
             }
             const size_t tbytes = (size_t) n_exp * sizeof(const uint8_t *);
             for (uint32_t lil = 0; lil < total_layers; ++lil) {

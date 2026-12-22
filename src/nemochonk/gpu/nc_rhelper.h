@@ -975,6 +975,43 @@ static inline void nc_rh_cpu_relax() {
 #endif
 }
 
+static inline void nc_rh_idle_sleep_us(uint32_t us) {
+    if (us == 0u) {
+        return;
+    }
+#if defined(_WIN32)
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+    struct TimerHolder {
+        HANDLE handle = nullptr;
+        ~TimerHolder() {
+            if (handle != nullptr) {
+                (void) CloseHandle(handle);
+                handle = nullptr;
+            }
+        }
+    };
+    thread_local TimerHolder timer;
+    if (timer.handle == nullptr) {
+        timer.handle = CreateWaitableTimerExW(nullptr, nullptr,
+                                              CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                              TIMER_ALL_ACCESS);
+    }
+    if (timer.handle != nullptr) {
+        LARGE_INTEGER due{};
+        due.QuadPart = -static_cast<LONGLONG>(us) * 10LL;
+        if (SetWaitableTimer(timer.handle, &due, 0, nullptr, nullptr, FALSE)) {
+            (void) WaitForSingleObject(timer.handle, INFINITE);
+            return;
+        }
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+#else
+    std::this_thread::sleep_for(std::chrono::microseconds(us));
+#endif
+}
+
 struct NcRhRegion {
     std::string name;
     bool        is_creator = false;
